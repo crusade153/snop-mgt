@@ -16,6 +16,7 @@ npm run verify:bom # BOM 마트·자재 귀속 실데이터 검증 (아래 참�
 npm run verify:ads # 재고 장표 ADS(판매출고+생산투입) 실데이터 검증
 npm run verify:weekly # 주간 요약장표(주차 계산·분류·적재 불변식·두 축 합계 일치) 실데이터 검증
 npm run verify:sales  # 매출 리포트(부호 분해·축 합계·부분월·제품 중복) 실데이터 검증
+npm run verify:flow3d # 재고 흐름 3D(/weekly·/materials·/delivery 원 단위 대조) 실데이터 검증 — SUPABASE_SERVICE_ROLE_KEY 필요
 ```
 
 **테스트 프레임워크가 없다.** 자동 검증은 `scripts/verify-bom-mart.mjs`·`verify-ads.mjs`·`verify-weekly.mjs`·`verify-sales-report.mjs` 뿐이며,
@@ -79,6 +80,10 @@ middleware.ts             전 경로 인증 게이트
 `/sales-report` 는 청구매출 단독 장표다(`lib/sales-report/`, `actions/sales-report-actions.ts`).
 **다른 화면과 데이터를 공유하지 않는다** — 전용 액션·전용 캐시 키를 쓰므로 대시보드 집계에 영향이 없다.
 집계·판정은 `lib/sales-report/board.ts` 순수 함수에 있고 화면은 표시·필터·페이지네이션만 한다.
+
+`/flow-3d` 는 재고 흐름 시각화 탭이다(공장 적치·출고 맵 + CM 흐름·결품 관제, 기본 2D 흐름판 + three.js 「공장 조감도」).
+**새 기준을 만들지 않는다** — 금액은 `/weekly`(창고 3그룹)·`/materials`, 미납은 `/delivery` 와 원 단위로 같아야 하고 `verify:flow3d` 가 지킨다.
+계약은 `types/flow3d.ts`, 판정·문구는 `lib/flow3d/*`, 확정된 판단과 남은 일은 `docs/flow3d-todo.md`, 3D 에셋 규격은 `docs/flow3d-assets.md`.
 
 ### 캐시 규약
 

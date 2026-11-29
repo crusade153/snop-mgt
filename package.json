@@ -10,12 +10,15 @@
     "verify:bom": "node --experimental-strip-types scripts/verify-bom-mart.mjs",
     "verify:ads": "node --experimental-strip-types scripts/verify-ads.mjs",
     "verify:weekly": "node --experimental-strip-types scripts/verify-weekly.mjs",
-    "verify:sales": "node --experimental-strip-types scripts/verify-sales-report.mjs"
+    "verify:sales": "node --experimental-strip-types scripts/verify-sales-report.mjs",
+    "verify:flow3d": "node --experimental-strip-types scripts/verify-flow3d.mjs"
   },
   "dependencies": {
     "@google-cloud/bigquery": "^8.1.1",
     "@hookform/resolvers": "^5.2.2",
     "@neondatabase/serverless": "^1.1.0",
+    "@react-three/drei": "10.7.9",
+    "@react-three/fiber": "9.8.2",
     "@supabase/ssr": "^0.8.0",
     "@supabase/supabase-js": "^2.90.1",
     "@tanstack/react-query": "^5.90.18",
@@ -29,6 +32,7 @@
     "react-dom": "19.2.3",
     "react-hook-form": "^7.71.1",
     "tailwind-merge": "^3.4.0",
+    "three": "0.187.0",
     "xlsx": "^0.18.5",
     "zod": "^4.3.5",
     "zustand": "^5.0.10"
@@ -38,6 +42,7 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@types/three": "0.187.0",
     "eslint": "^9",
     "eslint-config-next": "16.1.2",
     "tailwindcss": "^4",

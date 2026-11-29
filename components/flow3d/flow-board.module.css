@@ -1,0 +1,20 @@
+.board { container-type: inline-size; }
+.columns { display: none; }
+.lane { display: grid; gap: 7px; }
+.column { display: grid; min-width: 0; align-content: center; gap: 6px; }
+.connections { display: grid; min-width: 0; align-content: center; gap: 4px; margin-inline-start: 18px; }
+.canvas { display: none; }
+
+@container (min-width: 800px) {
+  .columns, .lane { display: grid; gap: 0; }
+  .columns[data-type="plant"], .lane[data-type="plant"] {
+    grid-template-columns: minmax(128px, 1fr) minmax(79px, .5fr) minmax(136px, 1fr) minmax(79px, .5fr) minmax(138px, 1fr) minmax(79px, .5fr) minmax(111px, .82fr);
+  }
+  .columns[data-type="cm"], .lane[data-type="cm"] {
+    grid-template-columns: minmax(143px, 1fr) minmax(100px, .6fr) minmax(168px, 1.15fr) minmax(100px, .6fr) minmax(133px, .85fr);
+  }
+  .column, .connections { z-index: 1; }
+  .connections { margin-inline-start: 0; justify-items: center; gap: 10px; }
+  .canvas { display: block; }
+  .mobileHeading, .mobileRoute { display: none; }
+}

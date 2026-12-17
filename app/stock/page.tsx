@@ -10,10 +10,9 @@ import { getDashboardData } from '@/actions/dashboard-actions';
 import { useUrlFilters } from '@/hooks/use-url-filters';
 import { useKoreanInput } from '@/hooks/use-korean-input';
 import { useFavorites } from '@/hooks/use-favorites';
-import { useUiStore } from '@/store/ui-store';
+import { selectInventoryUnitMode, useUiStore } from '@/store/ui-store';
 import { useDateStore } from '@/store/date-store';
 import { format, subDays } from 'date-fns';
-import * as XLSX from 'xlsx';
 import {
   ArrowDown, ArrowUp, ArrowUpDown, BarChart3, Boxes, CheckSquare, ChevronDown, ChevronLeft,
   ChevronRight, Coins, Download, Eye, EyeOff, Factory, Layers, Maximize2, Minimize2, Rows3,
@@ -30,14 +29,20 @@ import {
 import { INVENTORY_STATUS_RULE_TEXT, type InventoryRiskStatus } from '@/lib/inventory-status';
 import {
   buildInventoryBoard,
+  INVENTORY_BOARD_BUCKET_LABELS,
   INVENTORY_BOARD_STATUS_LABELS,
   INVENTORY_STATUS_ORDER,
+  sortInventoryBatches,
+  summarizeInventoryAds,
   type InventoryBoardBatchRow,
   type InventoryBoardBuckets,
   type InventoryBoardItemRow,
   type InventoryBoardStatus,
   type InventoryStatusFilter,
 } from '@/lib/inventory-board';
+import {
+  hasServingConversion, inventoryQuantity, INVENTORY_UNIT_LABELS, SIK_FALLBACK_TEXT, type InventoryUnitMode,
+} from '@/lib/inventory-units';
 import type { PriceSource } from '@/lib/ending-inventory-price';
 
 type SortKey =
@@ -49,9 +54,6 @@ type ViewLayout = 'item' | 'batch';
 /** 품목 뷰 열 밀도 — compact: 핵심 7열, full: 예전 분석표 전 컬럼 */
 type ColumnDensity = 'compact' | 'full';
 
-/** 엑셀 시트 한 줄. 컬럼이 필터에 따라 늘었다 줄었다 해서 키를 고정하지 않는다. */
-type ExcelRow = Record<string, string | number | null>;
-
 const ITEMS_PER_PAGE = 15;
 const BATCHES_PER_PAGE = 30;
 
@@ -61,11 +63,36 @@ const BATCHES_PER_PAGE = 30;
  */
 const ADS_BASIS_TEXT = 'ADS = 납품출고 + 생산투입 순소요(MB51 261-262) 일평균';
 
+function sortValue(item: InventoryBoardItemRow, key: SortKey) {
+  switch (key) {
+    case 'name': return item.name;
+    case 'ads30': return item.ads30;
+    case 'ads60': return item.ads60;
+    case 'ads90': return item.ads90;
+    case 'future': return item.targetDatePlan;
+    case 'qualityStock': return item.qualityStock;
+    case 'usableStock': return item.usableStock;
+    case 'wasteStock': return item.wasteStock;
+    case 'stockValue': return item.stockValue;
+    case 'turnoverDays': return item.turnoverDays;
+    case 'minRemain': return item.minRemainDays ?? Number.POSITIVE_INFINITY;
+    case 'bucket_under50': return item.buckets.under50;
+    case 'bucket_50_70': return item.buckets.r50_70;
+    case 'bucket_70_75': return item.buckets.r70_75;
+    case 'bucket_75_85': return item.buckets.r75_85;
+    case 'bucket_over85': return item.buckets.over85;
+    case 'bucket_noExpiry': return item.buckets.noExpiry;
+  }
+}
+
 function InventoryBoardPageInner() {
-  const { unitMode, inventoryViewMode, favoritesOnly } = useUiStore();
+  const unitMode = useUiStore(selectInventoryUnitMode);
+  const inventoryViewMode = useUiStore((state) => state.inventoryViewMode);
+  const favoritesOnly = useUiStore((state) => state.favoritesOnly);
   const { endDate: storeEndDate } = useDateStore();
   const { getParam, getIntParam, setParams, copyShareUrl } = useUrlFilters();
-  const { isFavorite, toggle: toggleFavorite } = useFavorites();
+  const { favorites, isFavorite, toggle: toggleFavorite } = useFavorites();
+  const filteredFavorites = favoritesOnly && favorites.length > 0 ? favorites : null;
 
   // ADS(30/60/90)는 항상 '오늘 기준 최근 90일'이라 헤더의 조회기간과 무관하게 고정 구간으로 읽는다.
   // (헤더 날짜를 과거로 당기면 ADS 가 과소 집계되던 문제 때문에 재고 분석 화면이 쓰던 방식을 유지한다)
@@ -131,6 +158,7 @@ function InventoryBoardPageInner() {
 
   const board = useMemo(() => {
     if (!data) return null;
+    const favoriteCodes = new Set(filteredFavorites?.map(({ matnr }) => matnr));
     return buildInventoryBoard(data, {
       viewMode: inventoryViewMode,
       stockType,
@@ -138,55 +166,46 @@ function InventoryBoardPageInner() {
       statusFilter: activeTab,
       searchTerm,
       favoritesOnly,
-      isFavorite,
+      isFavorite: (code) => favoriteCodes.has(code),
       showQuality,
       includeQualityInUsable,
       targetDate: storeEndDate,
     });
   }, [
     data, inventoryViewMode, stockType, productionLine, activeTab, searchTerm,
-    favoritesOnly, isFavorite, showQuality, includeQualityInUsable, storeEndDate,
+    favoritesOnly, filteredFavorites, showQuality, includeQualityInUsable, storeEndDate,
   ]);
 
+  const sortInServings = unitMode === 'SIK' &&
+    sortKey !== 'name' && sortKey !== 'stockValue' && sortKey !== 'turnoverDays' && sortKey !== 'minRemain';
   const sortedItems = useMemo(() => {
     if (!board) return [];
-    const list = [...board.items];
-
-    list.sort((a, b) => {
-      let valA: number | string = 0;
-      let valB: number | string = 0;
-
-      switch (sortConfig.key) {
-        case 'name': valA = a.name; valB = b.name; break;
-        case 'ads30': valA = a.ads30; valB = b.ads30; break;
-        case 'ads60': valA = a.ads60; valB = b.ads60; break;
-        case 'ads90': valA = a.ads90; valB = b.ads90; break;
-        case 'future': valA = a.targetDatePlan; valB = b.targetDatePlan; break;
-        case 'qualityStock': valA = a.qualityStock; valB = b.qualityStock; break;
-        case 'usableStock': valA = a.usableStock; valB = b.usableStock; break;
-        case 'wasteStock': valA = a.wasteStock; valB = b.wasteStock; break;
-        case 'stockValue': valA = a.stockValue; valB = b.stockValue; break;
-        case 'turnoverDays': valA = a.turnoverDays; valB = b.turnoverDays; break;
-        // 기한없음 품목은 '잔여일 무한대'로 두어 정렬 시 항상 뒤로 보낸다
-        case 'minRemain':
-          valA = a.minRemainDays ?? Number.POSITIVE_INFINITY;
-          valB = b.minRemainDays ?? Number.POSITIVE_INFINITY;
-          break;
-        case 'bucket_under50': valA = a.buckets.under50; valB = b.buckets.under50; break;
-        case 'bucket_50_70': valA = a.buckets.r50_70; valB = b.buckets.r50_70; break;
-        case 'bucket_70_75': valA = a.buckets.r70_75; valB = b.buckets.r70_75; break;
-        case 'bucket_75_85': valA = a.buckets.r75_85; valB = b.buckets.r75_85; break;
-        case 'bucket_over85': valA = a.buckets.over85; valB = b.buckets.over85; break;
-        case 'bucket_noExpiry': valA = a.buckets.noExpiry; valB = b.buckets.noExpiry; break;
-      }
-
-      if (valA < valB) return sortConfig.direction === 'asc' ? -1 : 1;
-      if (valA > valB) return sortConfig.direction === 'asc' ? 1 : -1;
-      return a.code.localeCompare(b.code);
+    const direction = sortDir === 'asc' ? 1 : -1;
+    const sortable = board.items.map((item) => {
+      const value = sortValue(item, sortKey) ?? 0;
+      if (!sortInServings || typeof value !== 'number') return { item, value, missing: false };
+      return {
+        item,
+        value: inventoryQuantity('SIK', item).convert(value),
+        missing: !hasServingConversion(item),
+      };
     });
-
-    return list;
-  }, [board, sortConfig.key, sortConfig.direction]);
+    sortable.sort((a, b) => {
+      if (a.missing !== b.missing) return a.missing ? 1 : -1;
+      if (a.value < b.value) return -direction;
+      if (a.value > b.value) return direction;
+      return a.item.code.localeCompare(b.item.code);
+    });
+    return sortable.map(({ item }) => item);
+  }, [board, sortKey, sortDir, sortInServings]);
+  const sortedBatches = useMemo(
+    () => board && layout === 'batch' ? sortInventoryBatches(board.batches) : null,
+    [board, layout]
+  );
+  const adsSummary = useMemo(
+    () => summarizeInventoryAds(board?.items ?? [], unitMode),
+    [board, unitMode]
+  );
 
   const perPage = layout === 'item' ? ITEMS_PER_PAGE : BATCHES_PER_PAGE;
   const totalRows = layout === 'item' ? sortedItems.length : board?.batches.length || 0;
@@ -198,8 +217,8 @@ function InventoryBoardPageInner() {
     [sortedItems, safePage]
   );
   const pagedBatches = useMemo(
-    () => (board?.batches || []).slice((safePage - 1) * BATCHES_PER_PAGE, safePage * BATCHES_PER_PAGE),
-    [board, safePage]
+    () => (sortedBatches ?? []).slice((safePage - 1) * BATCHES_PER_PAGE, safePage * BATCHES_PER_PAGE),
+    [sortedBatches, safePage]
   );
 
   const handlePageChange = (page: number) => {
@@ -207,98 +226,21 @@ function InventoryBoardPageInner() {
     document.getElementById('inventory-board-table')?.scrollIntoView({ behavior: 'smooth' });
   };
 
-  const formatQty = (val: number | undefined | null, conversion: number, baseUnit: string, fixed?: number) => {
-    const safeVal = val ?? 0;
-    const maxDecimals = fixed !== undefined ? fixed : unitMode === 'BOX' ? 1 : undefined;
-
-    if (unitMode === 'BOX') {
-      const boxes = safeVal / (conversion > 0 ? conversion : 1);
-      return {
-        value: boxes.toLocaleString(undefined, { maximumFractionDigits: maxDecimals }),
-        unit: 'BOX',
-        rawValue: Number(boxes.toFixed(maxDecimals ?? 1)),
-      };
-    }
-    return {
-      value: safeVal.toLocaleString(undefined, { maximumFractionDigits: maxDecimals }),
-      unit: baseUnit,
-      rawValue: safeVal,
-    };
-  };
-
   /** 품목요약 + 배치상세 두 시트를 한 파일에 담는다. 화면이 하나가 됐으니 파일도 하나여야 한다. */
-  const handleDownloadExcel = () => {
+  const handleDownloadExcel = async () => {
     if (!board) return;
-    const priceLabel = data?.priceAsOfLabel || '기말재고 단가';
-
-    const itemSheet = sortedItems.map((item) => {
-      const row: ExcelRow = {
-        '제품명': item.name,
-        '코드': item.code,
-        '재고구분': item.stockTypes.map((type) => INVENTORY_STOCK_TYPE_LABELS[type]).join(', '),
-        'DISPO': item.dispoCodes.join(', '),
-        '생산라인': item.productionLines.join(', '),
-        'ADS(30)': formatQty(item.ads30, item.umrezBox, item.unit, 0).rawValue,
-        'ADS(60)': formatQty(item.ads60, item.umrezBox, item.unit, 0).rawValue,
-        'ADS(90)': formatQty(item.ads90, item.umrezBox, item.unit, 0).rawValue,
-        // ADS 는 합계값이라 근거를 함께 내린다. 판매분은 ADS - 생산투입분이다.
-        'ADS(60) 판매출고분': formatQty(item.ads60 - item.usageAds60, item.umrezBox, item.unit, 0).rawValue,
-        'ADS(60) 생산투입분': formatQty(item.usageAds60, item.umrezBox, item.unit, 0).rawValue,
-        '생산계획(기준일)': formatQty(item.targetDatePlan, item.umrezBox, item.unit).rawValue,
-      };
-
-      if (showQualityColumn) {
-        row['품질재고'] = formatQty(item.qualityStock, item.umrezBox, item.unit).rawValue;
+    const { createInventoryWorkbook, downloadInventoryWorkbook } = await import('@/lib/inventory-board-export');
+    const workbook = createInventoryWorkbook(
+      sortedItems,
+      sortedBatches ?? sortInventoryBatches(board.batches),
+      {
+        mode: unitMode,
+        priceLabel: data?.priceAsOfLabel || '기말재고 단가',
+        quantityMode,
+        showQualityColumn,
       }
-
-      row['가용재고'] = formatQty(item.usableStock, item.umrezBox, item.unit).rawValue;
-      row['폐기재고'] = formatQty(item.wasteStock, item.umrezBox, item.unit).rawValue;
-      row['재고금액(원)'] = item.priceSource === 'ENDING_INVENTORY' ? Math.round(item.stockValue) : null;
-      row['단가구분'] = describePriceSource(item.priceSource, priceLabel);
-      row['회전일(90)'] = item.ads90 > 0 && item.turnoverDays < 90000 ? Math.round(item.turnoverDays) : null;
-      row['최단잔여일'] = item.minRemainDays;
-
-      INVENTORY_STATUS_ORDER.forEach((status) => {
-        row[`${INVENTORY_BOARD_STATUS_LABELS[status]}재고`] =
-          formatQty(item.statusQty[status], item.umrezBox, item.unit).rawValue;
-      });
-
-      BUCKET_COLUMNS.forEach(({ key, label }) => {
-        row[label] = formatQty(item.buckets[key], item.umrezBox, item.unit).rawValue;
-        row[`${label} 금액(원)`] =
-          item.priceSource === 'ENDING_INVENTORY' ? Math.round(item.bucketValues[key]) : null;
-      });
-
-      return row;
-    });
-
-    const batchSheet = board.batches.map((row, idx) => {
-      const qty = formatQty(row.quantity, row.umrezBox, row.unit);
-      const record: ExcelRow = {
-        'No': idx + 1,
-        '상태': INVENTORY_BOARD_STATUS_LABELS[row.status],
-        '제품명': row.name,
-        '코드': row.code,
-        '재고구분': INVENTORY_STOCK_TYPE_LABELS[row.stockType],
-        'DISPO': row.dispo || '',
-        '생산라인': row.productionLine || '',
-        '단위': unitMode === 'BOX' ? 'BOX' : row.unit,
-        '재고수량': qty.rawValue,
-        '재고금액(원)': row.priceSource === 'ENDING_INVENTORY' ? Math.round(row.stockValue) : null,
-        '단가구분': describePriceSource(row.priceSource, priceLabel),
-        '보관처': row.source === 'FBH' ? '물류센터(FBH)' : '플랜트',
-      };
-      if (quantityMode) record['위치정보'] = row.location === '-' ? '' : row.location;
-      record['소비기한'] = row.expirationDateStr;
-      record['잔여일수'] = row.remainDays;
-      record['잔여율(%)'] = row.remainRate !== null ? Number(row.remainRate.toFixed(1)) : null;
-      return record;
-    });
-
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(itemSheet), '품목요약');
-    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(batchSheet), '배치상세');
-    XLSX.writeFile(workbook, `재고통합장표_${format(new Date(), 'yyyyMMdd_HHmm')}.xlsx`);
+    );
+    downloadInventoryWorkbook(workbook, `재고통합장표_${format(new Date(), 'yyyyMMdd_HHmm')}.xlsx`);
   };
 
   if (isLoading) return <LoadingSpinner />;
@@ -407,15 +349,7 @@ function InventoryBoardPageInner() {
           value={`${board.summary.itemCount.toLocaleString()}개 품목`}
           sub={`${board.summary.batchRowCount.toLocaleString()}개 배치 행`}
         />
-        <AdsSummaryCard
-          ads30={board.summary.totalAds30}
-          ads60={board.summary.totalAds60}
-          ads90={board.summary.totalAds90}
-          usageAds30={board.summary.totalUsageAds30}
-          usageAds60={board.summary.totalUsageAds60}
-          usageAds90={board.summary.totalUsageAds90}
-          unitMode={unitMode}
-        />
+        <AdsSummaryCard {...adsSummary} itemCount={board.summary.itemCount} unitMode={unitMode} />
       </div>
 
       <InventoryClassificationFilter
@@ -484,7 +418,8 @@ function InventoryBoardPageInner() {
           <div className="flex items-center gap-3">
             <span className="text-[11px] font-normal text-neutral-500">
               {layout === 'item' ? '행을 클릭하면 상세가 펼쳐집니다 · ' : ''}
-              단위: {unitMode === 'BOX' ? 'BOX (환산)' : '기준 (EA/KG)'}
+              단위: {unitMode === 'BASE' ? '기준 (EA/KG)' : INVENTORY_UNIT_LABELS[unitMode]}
+              {unitMode === 'SIK' && adsSummary.missingCount > 0 && ` · ${SIK_FALLBACK_TEXT}`}
             </span>
             {layout === 'item' && (
               <div className="flex bg-neutral-100 p-0.5 rounded-md">
@@ -588,7 +523,7 @@ function InventoryBoardPageInner() {
                       compact={isCompact}
                       showQualityColumn={showQualityColumn}
                       quantityMode={quantityMode}
-                      formatQty={formatQty}
+                      unitMode={unitMode}
                       priceLabel={priceLabel}
                       isFavorite={isFavorite(item.code)}
                       onToggleFavorite={() => toggleFavorite(item.code, item.name)}
@@ -632,7 +567,7 @@ function InventoryBoardPageInner() {
               </thead>
               <tbody className="divide-y divide-neutral-200">
                 {pagedBatches.map((row, idx) => {
-                  const qty = formatQty(row.quantity, row.umrezBox, row.unit);
+                  const qty = inventoryQuantity(unitMode, row);
                   return (
                     <tr key={`${row.code}-${row.expirationDateStr}-${row.location}-${idx}`} className="hover:bg-[#F9F9F9] transition-colors h-[52px]">
                       <td className="px-2 py-3 text-center text-neutral-400 text-xs">{(safePage - 1) * BATCHES_PER_PAGE + idx + 1}</td>
@@ -667,7 +602,7 @@ function InventoryBoardPageInner() {
                         </div>
                       </td>
                       <td className="px-2 py-3 text-center text-neutral-500 text-xs">{qty.unit}</td>
-                      <td className="px-4 py-3 text-right font-bold text-neutral-900 text-base bg-blue-50/20">{qty.value}</td>
+                      <td className="px-4 py-3 text-right font-bold text-neutral-900 text-base bg-blue-50/20">{qty.format(row.quantity)}</td>
                       <td className="px-4 py-3 text-right bg-emerald-50/20 whitespace-nowrap">
                         <PriceCell priceSource={row.priceSource} stockValue={row.stockValue} />
                       </td>
@@ -726,20 +661,19 @@ function InventoryBoardPageInner() {
 }
 
 const BUCKET_COLUMNS: Array<{ key: keyof InventoryBoardBuckets; label: string; className: string }> = [
-  { key: 'under50', label: '~50% (유효)', className: 'text-[#C62828] bg-red-50/30 border-l border-neutral-200' },
-  { key: 'r50_70', label: '50~70%', className: 'text-[#E65100] bg-orange-50/30' },
-  { key: 'r70_75', label: '70~75%', className: 'text-[#F57F17] bg-yellow-50/50' },
-  { key: 'r75_85', label: '75~85%', className: 'text-[#1565C0] bg-blue-50/30' },
-  { key: 'over85', label: '85%~', className: 'text-[#2E7D32] bg-green-50/30' },
-  { key: 'noExpiry', label: '기한없음', className: 'text-neutral-600 bg-neutral-50/60' },
+  { key: 'under50', label: INVENTORY_BOARD_BUCKET_LABELS.under50, className: 'text-[#C62828] bg-red-50/30 border-l border-neutral-200' },
+  { key: 'r50_70', label: INVENTORY_BOARD_BUCKET_LABELS.r50_70, className: 'text-[#E65100] bg-orange-50/30' },
+  { key: 'r70_75', label: INVENTORY_BOARD_BUCKET_LABELS.r70_75, className: 'text-[#F57F17] bg-yellow-50/50' },
+  { key: 'r75_85', label: INVENTORY_BOARD_BUCKET_LABELS.r75_85, className: 'text-[#1565C0] bg-blue-50/30' },
+  { key: 'over85', label: INVENTORY_BOARD_BUCKET_LABELS.over85, className: 'text-[#2E7D32] bg-green-50/30' },
+  { key: 'noExpiry', label: INVENTORY_BOARD_BUCKET_LABELS.noExpiry, className: 'text-neutral-600 bg-neutral-50/60' },
 ];
 
-type FormatQty = (val: number | undefined | null, conversion: number, baseUnit: string, fixed?: number) =>
-  { value: string; unit: string; rawValue: number };
+type FormatQty = ReturnType<typeof inventoryQuantity>['format'];
 
 /** 품목 요약 행 + (펼쳤을 때) 분석 수치 + 배치 상세 행 */
 function ItemRows({
-  item, expanded, onToggle, colCount, compact, showQualityColumn, quantityMode, formatQty, priceLabel, isFavorite, onToggleFavorite,
+  item, expanded, onToggle, colCount, compact, showQualityColumn, quantityMode, unitMode, priceLabel, isFavorite, onToggleFavorite,
 }: {
   item: InventoryBoardItemRow;
   expanded: boolean;
@@ -748,20 +682,21 @@ function ItemRows({
   compact: boolean;
   showQualityColumn: boolean;
   quantityMode: boolean;
-  formatQty: FormatQty;
+  unitMode: InventoryUnitMode;
   priceLabel: string;
   isFavorite: boolean;
   onToggleFavorite: () => void;
 }) {
-  const dUsable = formatQty(item.usableStock, item.umrezBox, item.unit);
-  const dWaste = formatQty(item.wasteStock, item.umrezBox, item.unit);
-  const dQuality = formatQty(item.qualityStock, item.umrezBox, item.unit);
-  const dPlan = formatQty(item.targetDatePlan, item.umrezBox, item.unit);
-  const dAds30 = formatQty(item.ads30, item.umrezBox, item.unit, 0);
-  const dAds60 = formatQty(item.ads60, item.umrezBox, item.unit, 0);
-  const dAds90 = formatQty(item.ads90, item.umrezBox, item.unit, 0);
+  const { format: formatQty, unit } = inventoryQuantity(unitMode, item);
+  const dUsable = formatQty(item.usableStock);
+  const dWaste = formatQty(item.wasteStock);
+  const dQuality = formatQty(item.qualityStock);
+  const dPlan = formatQty(item.targetDatePlan);
+  const dAds30 = formatQty(item.ads30, true);
+  const dAds60 = formatQty(item.ads60, true);
+  const dAds90 = formatQty(item.ads90, true);
   // ADS 는 판매출고 + 생산투입 합계라, 투입분이 섞인 품목만 근거를 한 줄 더 보여준다
-  const dUsageAds60 = formatQty(item.usageAds60, item.umrezBox, item.unit, 0);
+  const dUsageAds60 = formatQty(item.usageAds60, true);
   const hasUsageAds = item.usageAds60 > 0;
 
   let displayTurnover = '-';
@@ -809,13 +744,13 @@ function ItemRows({
             {/* 재고 — 가용을 크게, 폐기·품질은 보조로 붙인다 */}
             <td className="px-3 py-3 text-right whitespace-nowrap">
               <div className="text-[15px] font-bold text-neutral-900">
-                {dUsable.value} <span className="text-[10px] font-normal text-neutral-400">{dUsable.unit}</span>
+                {dUsable} <span className="text-[10px] font-normal text-neutral-400">{unit}</span>
               </div>
               {/* 이상이 있을 때만 보조 수치를 붙인다. '전량 가용' 같은 문구를 모든 행에 깔면 그게 노이즈다 */}
               {(item.wasteStock > 0 || (showQualityColumn && item.qualityStock > 0)) && (
                 <div className="mt-0.5 flex justify-end gap-2 text-[10px] font-bold">
-                  {item.wasteStock > 0 && <span className="text-[#C62828]">폐기 {dWaste.value}</span>}
-                  {showQualityColumn && item.qualityStock > 0 && <span className="text-purple-700">품질 {dQuality.value}</span>}
+                  {item.wasteStock > 0 && <span className="text-[#C62828]">폐기 {dWaste}</span>}
+                  {showQualityColumn && item.qualityStock > 0 && <span className="text-purple-700">품질 {dQuality}</span>}
                 </div>
               )}
             </td>
@@ -832,11 +767,11 @@ function ItemRows({
                     {Math.round(item.turnoverDays)}<span className="text-[10px] font-normal text-neutral-400">일</span>
                   </div>
                   <div className="text-[10px] text-neutral-400">
-                    {(item.turnoverDays / 30).toFixed(1)}개월 · ADS60 {dAds60.value}
+                    {(item.turnoverDays / 30).toFixed(1)}개월 · ADS60 {dAds60}
                   </div>
                   {hasUsageAds && (
-                    <div className="text-[10px] text-amber-700" title={`ADS(60) 중 생산투입(261-262) 순소요 ${dUsageAds60.value}${dUsageAds60.unit}`}>
-                      생산투입 {dUsageAds60.value}
+                    <div className="text-[10px] text-amber-700" title={`ADS(60) 중 생산투입(261-262) 순소요 ${dUsageAds60}${unit}`}>
+                      생산투입 {dUsageAds60}
                     </div>
                   )}
                 </>
@@ -850,48 +785,48 @@ function ItemRows({
 
             <td className="px-3 py-3 text-center">
               {item.targetDatePlan > 0
-                ? <span className="px-2 py-1 rounded bg-[#E3F2FD] text-[#1565C0] text-[11px] font-bold">{dPlan.value}</span>
+                ? <span className="px-2 py-1 rounded bg-[#E3F2FD] text-[#1565C0] text-[11px] font-bold">{dPlan}</span>
                 : <span className="text-neutral-300 text-[11px]">-</span>}
             </td>
           </>
         ) : (
           <>
             <td className="px-2 py-3 text-right text-neutral-600 bg-blue-50/20">
-              {dAds30.value}
+              {dAds30}
               {hasUsageAds && (
                 <div className="text-[10px] text-amber-700" title="ADS 중 생산투입(261-262) 순소요분입니다">
-                  투입 {formatQty(item.usageAds30, item.umrezBox, item.unit, 0).value}
+                  투입 {formatQty(item.usageAds30, true)}
                 </div>
               )}
             </td>
             <td className="px-2 py-3 text-right text-neutral-800 font-medium bg-blue-50/40">
-              {dAds60.value}
+              {dAds60}
               {hasUsageAds && (
                 <div className="text-[10px] font-normal text-amber-700" title="ADS 중 생산투입(261-262) 순소요분입니다">
-                  투입 {dUsageAds60.value}
+                  투입 {dUsageAds60}
                 </div>
               )}
             </td>
             <td className="px-2 py-3 text-right text-neutral-600 bg-blue-50/60">
-              {dAds90.value}
+              {dAds90}
               {hasUsageAds && (
                 <div className="text-[10px] text-amber-700" title="ADS 중 생산투입(261-262) 순소요분입니다">
-                  투입 {formatQty(item.usageAds90, item.umrezBox, item.unit, 0).value}
+                  투입 {formatQty(item.usageAds90, true)}
                 </div>
               )}
             </td>
             <td className="px-2 py-3 text-center">
               {item.targetDatePlan > 0
-                ? <span className="px-2 py-1 rounded bg-[#E3F2FD] text-[#1565C0] text-[11px] font-bold">{dPlan.value}</span>
+                ? <span className="px-2 py-1 rounded bg-[#E3F2FD] text-[#1565C0] text-[11px] font-bold">{dPlan}</span>
                 : <span className="text-neutral-300 text-[11px]">-</span>}
             </td>
             {showQualityColumn && (
               <td className="px-2 py-3 text-right font-bold text-purple-700 bg-purple-50/30">
-                {item.qualityStock > 0 ? dQuality.value : '-'}
+                {item.qualityStock > 0 ? dQuality : '-'}
               </td>
             )}
-            <td className="px-2 py-3 text-right font-bold text-green-800 bg-green-50/10">{dUsable.value}</td>
-            <td className="px-2 py-3 text-right font-bold text-[#C62828] bg-red-50/30">{item.wasteStock > 0 ? dWaste.value : '-'}</td>
+            <td className="px-2 py-3 text-right font-bold text-green-800 bg-green-50/10 whitespace-nowrap">{dUsable} <span className="text-[10px] font-normal text-neutral-500">{unit}</span></td>
+            <td className="px-2 py-3 text-right font-bold text-[#C62828] bg-red-50/30">{item.wasteStock > 0 ? dWaste : '-'}</td>
             <td className="px-2 py-3 text-right bg-emerald-50/20 whitespace-nowrap">
               <PriceCell priceSource={item.priceSource} stockValue={item.stockValue} />
             </td>
@@ -903,7 +838,7 @@ function ItemRows({
                 quantity={item.buckets[key]}
                 stockValue={item.bucketValues[key]}
                 priceSource={item.priceSource}
-                displayQuantity={formatQty(item.buckets[key], item.umrezBox, item.unit).value}
+                displayQuantity={formatQty(item.buckets[key])}
                 className={className}
               />
             ))}
@@ -916,7 +851,7 @@ function ItemRows({
           <td colSpan={colCount} className="p-0 bg-neutral-50 border-b-2 border-blue-100">
             {/* 요약 모드에서 접어둔 수치는 전부 여기에 있다 — 다른 화면으로 넘길 이유를 만들지 않는다 */}
             {compact && <ItemAnalysisStrip item={item} formatQty={formatQty} priceLabel={priceLabel} showQuality={showQualityColumn} />}
-            <BatchDetailTable batches={item.batches} quantityMode={quantityMode} formatQty={formatQty} />
+            <BatchDetailTable batches={item.batches} quantityMode={quantityMode} formatQty={formatQty} unit={unit} />
           </td>
         </tr>
       )}
@@ -926,17 +861,14 @@ function ItemRows({
 
 /** 펼침 영역 — 예전 재고현황 탭이 보여주던 배치별 정보를 그대로 담는다 */
 function BatchDetailTable({
-  batches, quantityMode, formatQty,
+  batches, quantityMode, formatQty, unit,
 }: {
   batches: InventoryBoardBatchRow[];
   quantityMode: boolean;
   formatQty: FormatQty;
+  unit: string;
 }) {
-  const sorted = [...batches].sort((a, b) => {
-    const aDays = a.remainDays ?? Number.POSITIVE_INFINITY;
-    const bDays = b.remainDays ?? Number.POSITIVE_INFINITY;
-    return aDays - bDays;
-  });
+  const sorted = useMemo(() => sortInventoryBatches(batches), [batches]);
 
   return (
     <div className="px-4 py-3">
@@ -961,7 +893,6 @@ function BatchDetailTable({
           </thead>
           <tbody className="divide-y divide-neutral-100">
             {sorted.map((row, idx) => {
-              const qty = formatQty(row.quantity, row.umrezBox, row.unit);
               return (
                 <tr key={`${row.expirationDateStr}-${row.location}-${row.status}-${idx}`} className="hover:bg-blue-50/30">
                   <td className="px-3 py-2 text-center"><StatusBadge status={row.status} compact /></td>
@@ -989,7 +920,7 @@ function BatchDetailTable({
                     {row.dispo ? ` · ${row.dispo}` : ''}
                   </td>
                   <td className="px-3 py-2 text-right font-bold text-neutral-900">
-                    {qty.value} <span className="text-[10px] font-normal text-neutral-400">{qty.unit}</span>
+                    {formatQty(row.quantity)} <span className="text-[10px] font-normal text-neutral-400">{unit}</span>
                   </td>
                   <td className="px-3 py-2 text-right whitespace-nowrap">
                     <PriceCell priceSource={row.priceSource} stockValue={row.stockValue} />
@@ -1020,9 +951,9 @@ function ExpiryProfileCell({ item, formatQty, compact }: {
     label: INVENTORY_BOARD_STATUS_LABELS[status],
     value: item.statusQty[status],
     color: STATUS_BAR_COLOR[status],
-    text: formatQty(item.statusQty[status], item.umrezBox, item.unit).value,
+    text: formatQty(item.statusQty[status]),
   }));
-  const risky = active.filter((status) => status === 'disposed' || status === 'imminent');
+  const risky = segments.filter(({ key }) => key === 'disposed' || key === 'imminent');
 
   const head = (
     <div className="flex items-center gap-1.5">
@@ -1049,7 +980,7 @@ function ExpiryProfileCell({ item, formatQty, compact }: {
             risky.length > 0 ? (
               <span className="font-bold text-[#C62828]">
                 {risky
-                  .map((status) => `${INVENTORY_BOARD_STATUS_LABELS[status]} ${formatQty(item.statusQty[status], item.umrezBox, item.unit).value}`)
+                  .map(({ label, text }) => `${label} ${text}`)
                   .join(' · ')}
               </span>
             ) : null
@@ -1063,13 +994,13 @@ function ExpiryProfileCell({ item, formatQty, compact }: {
     <td className="px-2 py-2 bg-neutral-50/60 border-l border-neutral-200 align-top">
       {head}
       <div className="mt-1 flex flex-wrap gap-1">
-        {active.map((status) => (
+        {segments.map(({ key, label, text }) => (
           <span
-            key={status}
-            className={`rounded px-1 py-0.5 text-[10px] font-bold ${STATUS_CHIP_CLASS[status]}`}
-            title={`${INVENTORY_BOARD_STATUS_LABELS[status]} 재고`}
+            key={key}
+            className={`rounded px-1 py-0.5 text-[10px] font-bold ${STATUS_CHIP_CLASS[key]}`}
+            title={`${label} 재고`}
           >
-            {INVENTORY_BOARD_STATUS_LABELS[status]} {formatQty(item.statusQty[status], item.umrezBox, item.unit).value}
+            {label} {text}
           </span>
         ))}
         {active.length === 0 && <span className="text-[10px] text-neutral-300">-</span>}
@@ -1087,7 +1018,7 @@ function BucketProfileCell({ item, formatQty }: { item: InventoryBoardItemRow; f
       label,
       value: item.buckets[key],
       color: BUCKET_BAR_COLOR[key],
-      text: formatQty(item.buckets[key], item.umrezBox, item.unit).value,
+      text: formatQty(item.buckets[key]),
     }));
 
   const total = segments.reduce((sum, segment) => sum + segment.value, 0);
@@ -1105,7 +1036,7 @@ function BucketProfileCell({ item, formatQty }: { item: InventoryBoardItemRow; f
           riskQty > 0 ? (
             <>
               <span className="text-[13px] font-bold text-[#C62828]">~50%</span>
-              <span className="text-[11px] font-bold text-[#C62828]">{formatQty(riskQty, item.umrezBox, item.unit).value}</span>
+              <span className="text-[11px] font-bold text-[#C62828]">{formatQty(riskQty)}</span>
               <span className="text-[10px] text-neutral-400">({riskShare}%)</span>
             </>
           ) : top ? (
@@ -1213,9 +1144,9 @@ function ItemAnalysisStrip({ item, formatQty, priceLabel, showQuality }: {
   priceLabel: string;
   showQuality: boolean;
 }) {
-  const qty = (value: number) => formatQty(value, item.umrezBox, item.unit).value;
+  const qty = (value: number) => formatQty(value);
   /** ADS 는 일평균이라 소수점이 길게 붙는다. 표의 ADS 열과 같이 정수로 끊는다 */
-  const adsQty = (value: number) => formatQty(value, item.umrezBox, item.unit, 0).value;
+  const adsQty = (value: number) => formatQty(value, true);
   const priced = item.priceSource === 'ENDING_INVENTORY';
 
   return (
@@ -1437,12 +1368,6 @@ function PriceCell({ priceSource, stockValue }: { priceSource: PriceSource; stoc
   return <span className="text-neutral-300">-</span>;
 }
 
-function describePriceSource(priceSource: PriceSource, priceLabel: string) {
-  if (priceSource === 'ENDING_INVENTORY') return priceLabel;
-  if (priceSource === 'CURRENT_MONTH') return '당월생산';
-  return '단가없음';
-}
-
 const KPI_TONES = {
   emerald: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   rose: 'bg-rose-50 text-rose-700 border-rose-200',
@@ -1475,18 +1400,13 @@ function ValueKpiCard({ icon: Icon, tone, label, value, sub }: {
  * 평균 소진속도(ADS) 3구간을 카드 한 장에 담는다 — 카드 3장으로 펴면 헤더가 두 줄이 된다.
  * 합계 안에 생산투입분이 얼마나 섞였는지 밑줄로 같이 보여준다(판매만 보고 오해하지 않게).
  */
-function AdsSummaryCard({ ads30, ads60, ads90, usageAds30, usageAds60, usageAds90, unitMode }: {
-  ads30: number;
-  ads60: number;
-  ads90: number;
-  usageAds30: number;
-  usageAds60: number;
-  usageAds90: number;
-  unitMode: string;
-}) {
-  const fmt = (value: number) => unitMode === 'BOX'
-    ? value.toLocaleString(undefined, { maximumFractionDigits: 1 })
-    : Math.round(value).toLocaleString();
+function AdsSummaryCard({
+  ads30, ads60, ads90, usageAds30, usageAds60, usageAds90, missingCount, itemCount, unitMode,
+}: ReturnType<typeof summarizeInventoryAds> & { itemCount: number; unitMode: InventoryUnitMode }) {
+  const unitLabel = unitMode === 'BASE' ? 'EA/KG' : INVENTORY_UNIT_LABELS[unitMode];
+  const noServingTotals = itemCount > 0 && missingCount === itemCount;
+  const { format } = inventoryQuantity(unitMode, { unit: unitLabel, umrezBox: 1 });
+  const fmt = (value: number) => noServingTotals ? '—' : format(value, unitMode === 'BASE');
 
   return (
     <div className="bg-white rounded-lg border border-neutral-200 shadow-[0_1px_3px_rgba(0,0,0,0.08)] p-4 flex gap-3">
@@ -1495,7 +1415,7 @@ function AdsSummaryCard({ ads30, ads60, ads90, usageAds30, usageAds60, usageAds9
       </div>
       <div className="min-w-0">
         <div className="text-[11px] font-bold text-neutral-500" title={ADS_BASIS_TEXT}>
-          평균 소진속도 (Total ADS · {unitMode === 'BOX' ? 'BOX' : 'EA/KG'}/일)
+          평균 소진속도 (Total ADS · {unitLabel}/일)
         </div>
         <div className="mt-1 flex gap-4">
           {[
@@ -1515,6 +1435,9 @@ function AdsSummaryCard({ ads30, ads60, ads90, usageAds30, usageAds60, usageAds9
           ))}
         </div>
         <div className="text-[10px] text-neutral-400 mt-1">판매출고 + 생산투입(261-262)</div>
+        {missingCount > 0 && (
+          <div className="text-[10px] text-amber-700">식 환산비 미등록 {missingCount.toLocaleString()}개 품목 제외</div>
+        )}
       </div>
     </div>
   );

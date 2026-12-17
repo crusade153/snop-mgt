@@ -1,11 +1,12 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, Package, TrendingUp, AlertTriangle, ChevronLeft, ChevronRight } from 'lucide-react';
 import CanvasLineChart from '@/components/charts/canvas-line-chart';
 import ProductMaterialsSection from '@/components/product-materials-section';
-import { useUiStore } from '@/store/ui-store';
+import { selectInventoryUnitMode, useUiStore } from '@/store/ui-store';
+import { hasServingConversion, inventoryQuantity, SIK_FALLBACK_TEXT } from '@/lib/inventory-units';
 import { ProductDetailData } from '@/actions/product-actions';
 
 interface Props {
@@ -21,28 +22,24 @@ const STATUS_CONFIG: Record<string, { bg: string; text: string; label: string }>
 };
 
 export default function ProductDetailClient({ data }: Props) {
-  const { unitMode } = useUiStore();
+  const unitMode = useUiStore(selectInventoryUnitMode);
   const [prodPage, setProdPage] = useState(1);
   const prodItemsPerPage = 10;
 
-  const fmtQty = (val: number) => {
-    if (unitMode === 'BOX') {
-      const f = data.umrezBox > 0 ? data.umrezBox : 1;
-      return { v: (val / f).toLocaleString(undefined, { maximumFractionDigits: 1 }), u: 'BOX' };
-    }
-    return { v: val.toLocaleString(), u: data.unit };
-  };
+  const qty = useMemo(() => inventoryQuantity(unitMode, data), [unitMode, data]);
 
   // 판매 추이 차트 데이터 (일별 수량)
-  const sortedTrend = [...data.salesTrend].sort((a, b) => a.date.localeCompare(b.date));
-  const chartLabels = sortedTrend.map((r) => {
-    const d = r.date;
-    return d.length === 8 ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}` : d;
-  });
-  const chartQty = sortedTrend.map((r) => {
-    const q = fmtQty(r.qty);
-    return parseFloat(q.v.replace(/,/g, ''));
-  });
+  const sortedTrend = useMemo(
+    () => [...data.salesTrend].sort((a, b) => a.date.localeCompare(b.date)),
+    [data.salesTrend]
+  );
+  const chartLabels = useMemo(() => sortedTrend.map(({ date }) =>
+    date.length === 8 ? `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}` : date
+  ), [sortedTrend]);
+  const chartQty = useMemo(
+    () => sortedTrend.map((row) => qty.spreadsheet(row.qty)),
+    [sortedTrend, qty]
+  );
 
   // 생산 페이지네이션
   const totalProdPages = Math.ceil(data.production.length / prodItemsPerPage);
@@ -59,8 +56,6 @@ export default function ProductDetailClient({ data }: Props) {
   };
 
   const { kpi } = data;
-  const stockDisplay = fmtQty(kpi.totalStock);
-  const unfulfilledDisplay = fmtQty(kpi.unfulfilledQty);
 
   return (
     <div className="space-y-6 pb-10">
@@ -78,6 +73,9 @@ export default function ProductDetailClient({ data }: Props) {
         <div>
           <h1 className="text-[18px] font-bold text-neutral-900 leading-tight">{data.name}</h1>
           <p className="text-[11px] text-neutral-500 font-mono">{data.code}</p>
+          {unitMode === 'SIK' && !hasServingConversion(data) && (
+            <p className="text-xs text-neutral-500 mt-1">{SIK_FALLBACK_TEXT}</p>
+          )}
         </div>
       </div>
 
@@ -90,14 +88,14 @@ export default function ProductDetailClient({ data }: Props) {
           color="blue"
         />
         <KpiCard
-          title={`현재 재고 (${stockDisplay.u})`}
-          value={`${stockDisplay.v} ${stockDisplay.u}`}
+          title={`현재 재고 (${qty.unit})`}
+          value={`${qty.format(kpi.totalStock)} ${qty.unit}`}
           icon={<Package size={18} className="text-[#43A047]" />}
           color="green"
         />
         <KpiCard
-          title={`미납 수량 (${unfulfilledDisplay.u})`}
-          value={`${unfulfilledDisplay.v} ${unfulfilledDisplay.u}`}
+          title={`미납 수량 (${qty.unit})`}
+          value={`${qty.format(kpi.unfulfilledQty)} ${qty.unit}`}
           icon={<AlertTriangle size={18} className="text-[#E53935]" />}
           color={kpi.unfulfilledQty > 0 ? 'red' : 'neutral'}
           sub={kpi.unfulfilledValue > 0 ? `손실 ${Math.round(kpi.unfulfilledValue / 1000000).toLocaleString()}백만원` : undefined}
@@ -108,7 +106,7 @@ export default function ProductDetailClient({ data }: Props) {
       <div className="bg-white rounded border border-neutral-200 shadow-[0_1px_3px_rgba(0,0,0,0.08)] p-5">
         <h2 className="text-[15px] font-semibold text-neutral-900 mb-4">
           최근 60일 판매 추이
-          <span className="ml-2 text-[11px] font-normal text-neutral-400">단위: {unitMode === 'BOX' ? 'BOX' : data.unit}</span>
+          <span className="ml-2 text-[11px] font-normal text-neutral-400">단위: {qty.unit}</span>
         </h2>
         {chartLabels.length > 0 ? (
           <CanvasLineChart
@@ -143,13 +141,12 @@ export default function ProductDetailClient({ data }: Props) {
               </thead>
               <tbody className="divide-y divide-neutral-100">
                 {data.batches.map((b, idx) => {
-                  const qtyDisplay = fmtQty(b.qty);
                   const cfg = STATUS_CONFIG[b.status] || STATUS_CONFIG.healthy;
                   return (
                     <tr key={idx} className="hover:bg-neutral-50">
                       <td className="px-4 py-2.5 text-neutral-700">{b.location || '-'}</td>
                       <td className="px-4 py-2.5 text-right font-medium text-neutral-900">
-                        {qtyDisplay.v} <span className="text-[10px] text-neutral-400">{qtyDisplay.u}</span>
+                        {qty.format(b.qty)} <span className="text-[10px] text-neutral-400">{qty.unit}</span>
                       </td>
                       <td className="px-4 py-2.5 text-center text-neutral-600 font-mono text-xs">
                         {b.expirationDate ? formatDate(b.expirationDate) : '기한없음'}
@@ -197,18 +194,16 @@ export default function ProductDetailClient({ data }: Props) {
                 </thead>
                 <tbody className="divide-y divide-neutral-100">
                   {pagedProd.map((p, idx) => {
-                    const planD = fmtQty(p.planQty);
-                    const actualD = fmtQty(p.actualQty);
                     const rateColor = p.rate >= 90 ? '#1565C0' : '#E65100';
                     return (
                       <tr key={idx} className="hover:bg-neutral-50">
                         <td className="px-4 py-2.5 text-center font-mono text-xs text-neutral-600">{formatDate(p.date)}</td>
                         <td className="px-4 py-2.5 text-center text-neutral-700">{p.plant}</td>
                         <td className="px-4 py-2.5 text-right text-neutral-700">
-                          {planD.v} <span className="text-[10px] text-neutral-400">{planD.u}</span>
+                          {qty.format(p.planQty)} <span className="text-[10px] text-neutral-400">{qty.unit}</span>
                         </td>
                         <td className="px-4 py-2.5 text-right font-medium text-neutral-900">
-                          {actualD.v} <span className="text-[10px] text-neutral-400">{actualD.u}</span>
+                          {qty.format(p.actualQty)} <span className="text-[10px] text-neutral-400">{qty.unit}</span>
                         </td>
                         <td className="px-4 py-2.5 text-center">
                           <span className="font-bold text-sm" style={{ color: rateColor }}>

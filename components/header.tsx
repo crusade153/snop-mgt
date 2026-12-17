@@ -1,16 +1,27 @@
 'use client';
 
 import { Calendar, RefreshCw, Box, Layers, Factory, Warehouse, Building, Menu, Star } from 'lucide-react';
+import { usePathname } from 'next/navigation';
 import { useDateStore } from '@/store/date-store';
-import { useUiStore } from '@/store/ui-store';
+import { selectInventoryUnitMode, useUiStore } from '@/store/ui-store';
+import { INVENTORY_UNIT_LABELS } from '@/lib/inventory-units';
 import { useQueryClient } from '@tanstack/react-query';
 import { useFavorites } from '@/hooks/use-favorites';
 import { OnlineUsersBadge } from '@/components/online-users';
 
+const UNIT_OPTIONS = [
+  { mode: 'BASE', icon: Layers, selectedColor: 'text-blue-700' },
+  { mode: 'BOX', icon: Box, selectedColor: 'text-orange-700' },
+  { mode: 'SIK', icon: null, selectedColor: 'text-emerald-700' },
+] as const;
+
 export default function Header() {
+  const pathname = usePathname();
+  const supportsServing = pathname === '/stock' || pathname === '/dashboard' ||
+    pathname === '/favorites' || pathname.startsWith('/product/');
   const { startDate, endDate, setRange } = useDateStore();
+  const ui = useUiStore();
   const {
-    unitMode,
     setUnitMode,
     inventoryViewMode,
     setInventoryViewMode,
@@ -19,7 +30,8 @@ export default function Header() {
     setSidebarCollapsed,
     favoritesOnly,
     setFavoritesOnly,
-  } = useUiStore();
+  } = ui;
+  const activeUnit = supportsServing ? selectInventoryUnitMode(ui) : ui.unitMode;
   const queryClient = useQueryClient();
   const { favorites } = useFavorites();
 
@@ -29,7 +41,7 @@ export default function Header() {
   };
 
   return (
-    <header className={`fixed top-0 right-0 left-0 h-[60px] z-40 flex items-center justify-between px-4 lg:px-6 bg-white border-b border-neutral-200 transition-[left] duration-300 ${
+    <header className={`fixed top-0 right-0 left-0 h-[60px] z-40 flex items-center justify-between gap-2 px-4 lg:px-6 bg-white border-b border-neutral-200 transition-[left] duration-300 ${
       sidebarCollapsed ? 'lg:left-0' : 'lg:left-[240px]'
     }`}>
       <div className="flex items-center gap-3">
@@ -52,12 +64,10 @@ export default function Header() {
           </button>
         )}
         <h2 className="text-lg font-bold text-neutral-900 hidden sm:block">Biz-Control Tower</h2>
+        <OnlineUsersBadge />
       </div>
 
-      <div className="flex items-center gap-4">
-
-        <OnlineUsersBadge />
-
+      <div className="flex min-w-0 items-center gap-4 overflow-x-auto whitespace-nowrap">
         {/* 재고 뷰 모드 컨트롤러 (플랜트 / 물류센터) */}
         <div className="flex bg-neutral-100 p-1 rounded-lg border border-neutral-200">
             <button
@@ -132,14 +142,22 @@ export default function Header() {
         </div>
 
         {/* 단위 변환 토글 */}
-        <div className="relative bg-neutral-100 p-1 rounded-lg flex w-[140px]">
-          <div 
-            className={`absolute top-1 bottom-1 w-[calc(50%-4px)] bg-white rounded shadow-sm transition-all duration-300 ease-out border border-neutral-200/50 ${
-              unitMode === 'BOX' ? 'left-[calc(50%+2px)]' : 'left-1'
-            }`}
-          />
-          <button onClick={() => setUnitMode('BASE')} className={`relative z-10 flex-1 flex items-center justify-center gap-1 py-1 text-xs font-bold ${unitMode==='BASE'?'text-blue-700':'text-neutral-500'}`}><Layers size={14}/> 기준</button>
-          <button onClick={() => setUnitMode('BOX')} className={`relative z-10 flex-1 flex items-center justify-center gap-1 py-1 text-xs font-bold ${unitMode==='BOX'?'text-orange-700':'text-neutral-500'}`}><Box size={14}/> BOX</button>
+        <div role="group" aria-label="수량 단위" className="order-first flex shrink-0 rounded-lg bg-neutral-100 p-1 2xl:order-none">
+          {UNIT_OPTIONS.filter(({ mode }) => mode !== 'SIK' || supportsServing).map(({ mode, icon: Icon, selectedColor }) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setUnitMode(mode)}
+              aria-pressed={activeUnit === mode}
+              title={mode === 'SIK' ? '식 (SIK)' : undefined}
+              className={`flex items-center justify-center gap-1 rounded px-2.5 py-1 text-xs font-bold whitespace-nowrap ${
+                activeUnit === mode ? `bg-white shadow-sm ${selectedColor}` : 'text-neutral-500 hover:text-neutral-700'
+              }`}
+            >
+              {Icon && <Icon size={14} />}
+              {INVENTORY_UNIT_LABELS[mode]}
+            </button>
+          ))}
         </div>
 
       </div>

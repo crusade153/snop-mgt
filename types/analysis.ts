@@ -55,6 +55,8 @@ export interface IntegratedItem {
   
   umrezBox: number; 
 
+  sikPerBase?: number;
+
   totalReqQty: number;           
   totalActualQty: number;        
   totalUnfulfilledQty: number;   

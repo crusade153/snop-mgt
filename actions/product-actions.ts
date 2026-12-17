@@ -1,6 +1,7 @@
 'use server'
 
 import bigqueryClient from '@/lib/bigquery';
+import { getInventoryServingFactors } from '@/lib/inventory-serving-factors';
 import { SapOrder, SapInventory, SapProduction } from '@/types/sap';
 import { unstable_cache } from 'next/cache';
 import { format, subDays } from 'date-fns';
@@ -10,6 +11,7 @@ export interface ProductDetailData {
   name: string;
   unit: string;
   umrezBox: number;
+  sikPerBase?: number;
   // 판매 추이 (최근 60일, 일별)
   salesTrend: { date: string; qty: number; amount: number }[];
   // KPI
@@ -108,10 +110,11 @@ async function getProductDetailUncached(matnr: string): Promise<{ success: boole
   `;
 
   try {
-    const [[salesRows], [invRows], [prodRows]] = await Promise.all([
+    const [[salesRows], [invRows], [prodRows], servingFactors] = await Promise.all([
       bigqueryClient.query({ query: salesQuery }),
       bigqueryClient.query({ query: inventoryQuery }),
       bigqueryClient.query({ query: productionQuery }),
+      getInventoryServingFactors(),
     ]);
 
     if (!salesRows.length && !invRows.length) {
@@ -122,6 +125,8 @@ async function getProductDetailUncached(matnr: string): Promise<{ success: boole
     const name: string = firstRow?.ARKTX || firstRow?.MATNR_T || matnr;
     const unit: string = firstRow?.MEINS || 'EA';
     const umrezBox: number = Number(firstRow?.UMREZ_BOX) || 1;
+    const conversion = servingFactors?.[matnr];
+    const sikPerBase = conversion?.unit === unit ? conversion.sikPerBase : undefined;
 
     // 판매 추이
     const salesTrend = (salesRows as any[]).map((r) => ({
@@ -175,6 +180,7 @@ async function getProductDetailUncached(matnr: string): Promise<{ success: boole
         name,
         unit,
         umrezBox,
+        sikPerBase,
         salesTrend,
         kpi: { sales30Amount, totalStock, unfulfilledQty, unfulfilledValue },
         batches,
@@ -192,7 +198,7 @@ export async function getProductDetail(matnr: string): Promise<{ success: boolea
 
   return unstable_cache(
     async () => getProductDetailUncached(productCode),
-    ['product-detail-v2-price-month-fallback', productCode],
+    ['product-detail-v3-serving-factors', productCode],
     { revalidate: 600, tags: ['report-data'] }
   )();
 }

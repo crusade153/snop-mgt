@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useDashboardData } from '@/hooks/use-dashboard';
 import {
   AlertTriangle,
@@ -16,7 +16,8 @@ import {
   Trophy,
 } from 'lucide-react';
 import { DashboardAnalysis, IntegratedItem } from '@/types/analysis';
-import { useUiStore } from '@/store/ui-store';
+import { selectInventoryUnitMode, useUiStore } from '@/store/ui-store';
+import { inventoryQuantity, INVENTORY_UNIT_LABELS, SIK_FALLBACK_TEXT } from '@/lib/inventory-units';
 import { useFavorites } from '@/hooks/use-favorites';
 import { OnlineUsersPanel } from '@/components/online-users';
 import { getKpiTrend, getBillingRevenue } from '@/actions/dashboard-actions';
@@ -29,8 +30,10 @@ interface Props {
 
 export default function DashboardClientUserInterface({ initialData }: Props) {
   const { data, isLoading } = useDashboardData(initialData || undefined);
-  const { unitMode, favoritesOnly, setFavoritesOnly } = useUiStore();
-  const { favorites, isFavorite } = useFavorites();
+  const unitMode = useUiStore(selectInventoryUnitMode);
+  const favoritesOnly = useUiStore((state) => state.favoritesOnly);
+  const { favorites } = useFavorites();
+  const filteredFavorites = favoritesOnly && favorites.length > 0 ? favorites : null;
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
@@ -56,6 +59,18 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
     refetchOnWindowFocus: false,
   });
 
+  const favItems = useMemo(() => {
+    if (!favoritesOnly) return null;
+    if (!filteredFavorites) return [];
+    const favoriteCodes = new Set(filteredFavorites.map(({ matnr }) => matnr));
+    return data?.integratedArray.filter((item) => favoriteCodes.has(item.code)) ?? [];
+  }, [data, favoritesOnly, filteredFavorites]);
+  const displayItems = useMemo(() => {
+    const items = [...(favItems ?? data?.integratedArray ?? [])];
+    items.sort((a, b) => b.totalUnfulfilledValue - a.totalUnfulfilledValue);
+    return favItems ? items : items.slice(0, 20);
+  }, [data, favItems]);
+
   if (isLoading) return (
     <div className="flex items-center justify-center h-[calc(100vh-100px)]">
       <div className="flex flex-col items-center gap-3">
@@ -68,10 +83,6 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
   if (!data) return <div className="p-10 text-center text-status-error">데이터 로드 실패</div>;
 
   // 즐겨찾기 필터 적용 파생 KPI
-  const favItems = favoritesOnly
-    ? data.integratedArray.filter((item: IntegratedItem) => isFavorite(item.code))
-    : null;
-
   const displayKpis = favItems
     ? {
         productSales: favItems.reduce((s: number, i: IntegratedItem) => s + i.totalSalesAmount, 0),
@@ -101,17 +112,6 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
     : data.salesAnalysis.topProducts;
 
   const totalForStockBar = favItems ? favItems.length : data.integratedArray.length;
-
-  const formatQty = (val: number, conversion: number, baseUnit: string) => {
-    if (unitMode === 'BOX') {
-      const factor = conversion > 0 ? conversion : 1;
-      return { 
-        value: (val / factor).toLocaleString(undefined, { maximumFractionDigits: 1 }), 
-        unit: 'BOX' 
-      };
-    }
-    return { value: val.toLocaleString(), unit: baseUnit };
-  };
 
   return (
     <div className="space-y-6">
@@ -237,7 +237,8 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
                 <th className="px-4 py-3 border-b border-neutral-200 text-[13px] font-bold text-neutral-700">제품명</th>
                 <th className="px-4 py-3 border-b border-neutral-200 text-[13px] font-bold text-neutral-700 text-right">미납금액(백만원)</th>
                 <th className="px-4 py-3 border-b border-neutral-200 text-[13px] font-bold text-neutral-700 text-right">
-                  재고 ({unitMode === 'BOX' ? 'BOX' : '기준'})
+                  재고 ({INVENTORY_UNIT_LABELS[unitMode]})
+                  {unitMode === 'SIK' && <div className="text-[10px] font-normal text-neutral-500">{SIK_FALLBACK_TEXT}</div>}
                 </th>
                 <th className="px-4 py-3 border-b border-neutral-200 text-[13px] font-bold text-neutral-700 text-center w-[140px]">상태 및 구성</th>
                 <th className="px-4 py-3 border-b border-neutral-200 text-[13px] font-bold text-neutral-700 text-right group cursor-help">
@@ -253,10 +254,6 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
             </thead>
             <tbody className="divide-y divide-neutral-200">
               {(() => {
-                const sorted = [...data.integratedArray].sort((a: IntegratedItem, b: IntegratedItem) => b.totalUnfulfilledValue - a.totalUnfulfilledValue);
-                const displayItems = favoritesOnly
-                  ? sorted.filter((item: IntegratedItem) => isFavorite(item.code))
-                  : sorted.slice(0, 20);
                 if (favoritesOnly && displayItems.length === 0) {
                   return (
                     <tr>
@@ -272,10 +269,10 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
                 }
                 return displayItems.map((item: IntegratedItem) => {
                   
-                  const displayStock = formatQty(item.inventory.totalStock, item.umrezBox, item.unit);
-                  // ADS 는 일평균이라 소수점이 길게 붙는다. 표에서는 정수로 끊는다
-                  const displayAds = formatQty(Math.round(item.inventory.ads), item.umrezBox, item.unit);
-                  const disposedQty = formatQty(item.inventory.statusBreakdown?.disposed || 0, item.umrezBox, item.unit);
+                  const { format, unit } = inventoryQuantity(unitMode, item);
+                  const displayStock = format(item.inventory.totalStock);
+                  const displayAds = format(unitMode === 'SIK' ? item.inventory.ads : Math.round(item.inventory.ads));
+                  const disposedQty = format(item.inventory.statusBreakdown?.disposed);
 
                   return (
                     <tr key={item.code} className="hover:bg-[#F9F9F9] transition-colors h-[54px]">
@@ -293,8 +290,8 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
                         {Math.round(item.totalUnfulfilledValue / 1000000).toLocaleString()}
                       </td>
                       <td className="px-4 py-3 text-right text-neutral-700">
-                        {displayStock.value} 
-                        <span className="text-[10px] text-neutral-400 ml-1">{displayStock.unit}</span>
+                        {displayStock}
+                        <span className="text-[10px] text-neutral-400 ml-1">{unit}</span>
                       </td>
                       <td className="px-4 py-3 text-center">
                         {/* 🚨 상태 및 구성 시각화 영역 */}
@@ -314,7 +311,7 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
                           {item.inventory.totalStock > 0 && (
                             <div 
                               className="flex w-full h-1.5 bg-neutral-100 rounded-full overflow-hidden shadow-inner" 
-                              title={`총 ${displayStock.value} 중 폐기 ${disposedQty.value}`}
+                              title={`총 ${displayStock} ${unit} 중 폐기 ${disposedQty} ${unit}`}
                             >
                               <div style={{ width: `${((item.inventory.statusBreakdown?.healthy || 0) / item.inventory.totalStock) * 100}%` }} className="bg-[#42A5F5]"></div>
                               <div style={{ width: `${((item.inventory.statusBreakdown?.no_expiry || 0) / item.inventory.totalStock) * 100}%` }} className="bg-[#66BB6A]"></div>
@@ -329,14 +326,14 @@ export default function DashboardClientUserInterface({ initialData }: Props) {
                             <div className="flex justify-center w-full">
                               <span className="flex items-center gap-1 text-[10px] font-bold text-red-600 bg-red-50 px-1.5 py-0.5 rounded border border-red-200 animate-pulse">
                                 <AlertTriangle size={11} />
-                                폐기 {disposedQty.value} {disposedQty.unit}
+                                폐기 {disposedQty} {unit}
                               </span>
                             </div>
                           )}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-right font-medium text-neutral-800">
-                        {displayAds.value} <span className="text-[10px] text-neutral-400 font-normal">{displayAds.unit}</span>
+                        {displayAds} <span className="text-[10px] text-neutral-400 font-normal">{unit}</span>
                       </td>
                     </tr>
                   );

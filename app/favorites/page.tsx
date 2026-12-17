@@ -10,7 +10,8 @@ import {
 import { useFavorites } from '@/hooks/use-favorites';
 import { useKoreanInput } from '@/hooks/use-korean-input';
 import { useDashboardData } from '@/hooks/use-dashboard';
-import { useUiStore } from '@/store/ui-store';
+import { selectInventoryUnitMode, useUiStore } from '@/store/ui-store';
+import { inventoryQuantity, SIK_FALLBACK_TEXT, type InventoryUnitMode } from '@/lib/inventory-units';
 import { IntegratedItem } from '@/types/analysis';
 
 // ── 경보 계산 ─────────────────────────────────────────────────────────────────
@@ -81,18 +82,14 @@ function ProductCard({
 }: {
   item: IntegratedItem;
   onRemove: () => void;
-  unitMode: string;
+  unitMode: InventoryUnitMode;
 }) {
   const alerts = getAlerts(item);
   const rate = item.totalReqQty > 0 ? (item.totalActualQty / item.totalReqQty) * 100 : 100;
   const coverageDays = item.inventory.ads > 0 ? item.inventory.totalStock / item.inventory.ads : null;
 
-  const fmt = (val: number) => {
-    if (unitMode === 'BOX' && item.umrezBox > 0) {
-      return `${(val / item.umrezBox).toLocaleString(undefined, { maximumFractionDigits: 1 })} BOX`;
-    }
-    return `${val.toLocaleString()} ${item.unit}`;
-  };
+  const { format, unit } = inventoryQuantity(unitMode === 'BOX' && item.umrezBox <= 0 ? 'BASE' : unitMode, item);
+  const fmt = (val: number) => `${format(val)} ${unit}`;
 
   const statusColor: Record<string, string> = {
     healthy: 'bg-blue-50 border-blue-200',
@@ -155,7 +152,7 @@ function ProductCard({
           />
           <MetricCell
             icon={TrendingUp} label="ADS (60일 · 출고+투입)"
-            value={`${fmt(Math.round(item.inventory.ads))}/일`}
+            value={`${fmt(unitMode === 'SIK' ? item.inventory.ads : Math.round(item.inventory.ads))}/일`}
             borderB
           />
           <MetricCell
@@ -595,7 +592,7 @@ function SearchPanel({ isOpen, onClose, data, isFavorite, toggle }: any) {
 function FavoritesPageInner() {
   const { favorites, isFavorite, toggle } = useFavorites();
   const { data, isLoading } = useDashboardData();
-  const { unitMode } = useUiStore();
+  const unitMode = useUiStore(selectInventoryUnitMode);
   const [searchOpen, setSearchOpen] = useState(false);
 
   // 즐겨찾기 + integratedArray 매핑
@@ -631,6 +628,7 @@ function FavoritesPageInner() {
             내 관심 제품 현황
           </h1>
           <p className="text-[12px] text-neutral-500 mt-1">즐겨찾기한 제품의 재고·납품·미납 현황을 한눈에 확인하세요</p>
+          {unitMode === 'SIK' && <p className="text-xs text-neutral-500 mt-1">{SIK_FALLBACK_TEXT}</p>}
         </div>
         <button
           onClick={() => setSearchOpen(true)}

@@ -26,14 +26,13 @@ npm run verify:flow3d # 재고 흐름 3D(/weekly·/materials·/delivery 원 단�
 `'use server'` 모듈은 Next 런타임 밖에서 로드되지 않아 이 스크립트로 검증할 수 없기 때문이다.
 자재/BOM 계산을 건드렸으면 `npm run verify:bom` 을 돌려야 한다.
 
-## 데이터 소스 4개
+## 데이터 소스 3개
 
 | 소스 | 용도 | 접근 |
 | --- | --- | --- |
 | BigQuery `harimfood-361004.harim_sap_bi` / `harim_sap_bi_user` | SAP 미러. **읽기 전용** | `lib/bigquery.ts` (싱글톤, 없으면 import 시점에 throw) |
 | Supabase (앱 소유 프로젝트) | 인증·프로필·즐겨찾기·공지·담당자매핑·BOM 마트·재고 스냅샷 | `lib/admin-auth.ts` |
 | Supabase (원가팀 별도 프로젝트) | `ending_inventory` 재고 단가 | `lib/ending-inventory-price.ts`, REST 직접 호출 |
-| Neon Postgres | Python ML 파이프라인이 write 한 수요예측. **읽기 전용** | `lib/neon.ts` |
 
 주요 SAP 테이블: `SD_ZASSDDV0020`(납품/주문), `V_SD_SO1`·`SD_SO`(청구매출), `PP_ZASPPR1110`(생산오더),
 `V_MM_MCHB_ALL`·`MM_MCHB`(플랜트 배치재고), `V_WMV_CST_INVNLIST`(FBH 물류센터 재고),
@@ -324,7 +323,7 @@ middleware.ts             전 경로 인증 게이트
 `GOOGLE_PROJECT_ID` / `GOOGLE_CLIENT_EMAIL` / `GOOGLE_PRIVATE_KEY`(`\n` 이스케이프 허용),
 `NEXT_PUBLIC_SUPABASE_URL` / `NEXT_PUBLIC_SUPABASE_ANON_KEY` / `SUPABASE_SERVICE_ROLE_KEY`,
 `ENDING_INVENTORY_SUPABASE_URL` / `ENDING_INVENTORY_SUPABASE_ANON_KEY`,
-`NEON_DATABASE_URL`, `ADMIN_EMAILS`, `MCP_TOKEN`, `CRON_SECRET`(Vercel 전용),
+`ADMIN_EMAILS`, `MCP_TOKEN`, `CRON_SECRET`(Vercel 전용),
 선택: `GOOGLE_SHEETS_PRODUCT_CODE_SPREADSHEET_ID` / `_SHEET_NAME`.
 
 Vercel 배포. `next.config.ts` 의 `images.unoptimized: true` 는 무료 플랜 이미지 최적화 한도 회피용이므로 되돌리지 말 것.

@@ -4,8 +4,10 @@ import bigqueryClient from '@/lib/bigquery';
 import { analyzeSnopData } from '@/lib/analysis';
 import { SapOrder, SapInventory, SapProduction, SapProductConsumption, FbhInventory } from '@/types/sap';
 import { getEndingInventoryPrices, resolveUnitPrice } from '@/lib/ending-inventory-price';
+import { getInventoryServingFactors } from '@/lib/inventory-serving-factors';
 import { unstable_cache } from 'next/cache';
-import { gzipSync, gunzipSync } from 'zlib';
+import { gzip, gunzip } from 'node:zlib';
+import { promisify } from 'node:util';
 import { addMonths, format, subDays } from 'date-fns'; 
 
 /** BigQuery 는 DATE 컬럼을 { value: '2026-08-10' } 로 돌려준다. 날짜는 항상 문자열로 눕혀 넘긴다 */
@@ -145,25 +147,25 @@ async function fetchRawData(sDate: string, eDate: string) {
   `;
 
   try {
-    const [orderRes, prodRes, invRes, consumptionRes] = await Promise.all([
+    const fbhRequest = bigqueryClient.query({ query: fbhQuery })
+      .then(([rows]) => rows as FbhInventory[])
+      .catch((error) => {
+        console.warn('⚠️ FBH 재고 조회 실패:', error);
+        return [];
+      });
+
+    const [orderRes, prodRes, invRes, consumptionRes, fbhRows, prices, servingFactors] = await Promise.all([
       bigqueryClient.query({ query: orderQuery }),
       bigqueryClient.query({ query: productionQuery }),
       bigqueryClient.query({ query: inventoryQuery }),
-      bigqueryClient.query({ query: consumptionQuery })
+      bigqueryClient.query({ query: consumptionQuery }),
+      fbhRequest,
+      getEndingInventoryPrices(),
+      getInventoryServingFactors(),
     ]);
-
-    let fbhRows: FbhInventory[] = [];
-    try {
-      const [fbhRes] = await bigqueryClient.query({ query: fbhQuery });
-      fbhRows = fbhRes as FbhInventory[];
-    } catch (fbhError) {
-      console.warn("⚠️ FBH 재고 조회 실패:", fbhError);
-      fbhRows = []; 
-    }
 
     // 재고 평가금액은 SAP 표준가가 아니라 원가팀 기말재고 단가로 계산한다.
     // (표준가에는 미사용 자재의 5천만원/EA 같은 값이 남아 있어 금액이 30배 이상 튀었다)
-    const prices = await getEndingInventoryPrices();
     const inventory = (invRes[0] as SapInventory[]).map((row) => {
       const { unitPrice, source } = resolveUnitPrice(prices, row.MATNR, row.WERKS);
       return {
@@ -196,6 +198,7 @@ async function fetchRawData(sDate: string, eDate: string) {
       })),
       inventory,
       fbhInventory,
+      servingFactors,
       priceAsOfLabel: prices.asOfLabel,
     };
   } catch (e: any) {
@@ -204,17 +207,24 @@ async function fetchRawData(sDate: string, eDate: string) {
   }
 }
 
+const compress = promisify(gzip);
+const decompress = promisify(gunzip);
+
+async function encodeAnalysis(data: ReturnType<typeof analyzeSnopData>) {
+  const bytes = await compress(JSON.stringify({ success: true, data }));
+  return bytes.toString('base64');
+}
+
 const getCompressedAnalysis = async (sDate: string, eDate: string, startDateStr: string, endDateStr: string) => {
-    // v9: 기말재고 단가에 과거월 역탐색(최대 6개월)을 붙이면서 재고금액이 바뀌어 버전을 올립니다.
-    const cacheKey = `dashboard-analysis-v9-price-month-fallback-${sDate}-${eDate}`;
+    const cacheKey = `dashboard-analysis-v10-serving-factors-${sDate}-${eDate}`;
 
     return await unstable_cache(
       async () => {
-        const { orders, production, consumptions, inventory, fbhInventory, priceAsOfLabel } = await fetchRawData(sDate, eDate);
+        const { orders, production, consumptions, inventory, fbhInventory, servingFactors, priceAsOfLabel } = await fetchRawData(sDate, eDate);
 
         if ((!orders || orders.length === 0) && (!inventory || inventory.length === 0) && (!fbhInventory || fbhInventory.length === 0)) {
             const emptyData = analyzeSnopData([], [], [], [], startDateStr, endDateStr);
-            return gzipSync(JSON.stringify({ success: true, data: emptyData })).toString('base64');
+            return encodeAnalysis(emptyData);
         }
 
         const analyzedData = analyzeSnopData(
@@ -228,8 +238,12 @@ const getCompressedAnalysis = async (sDate: string, eDate: string, startDateStr:
           consumptions || []
         );
 
-        const compressed = gzipSync(JSON.stringify({ success: true, data: analyzedData })).toString('base64');
-        return compressed;
+        for (const item of analyzedData.integratedArray) {
+          const conversion = servingFactors?.[item.code];
+          if (conversion?.unit === item.unit) item.sikPerBase = conversion.sikPerBase;
+        }
+
+        return encodeAnalysis(analyzedData);
       },
       [cacheKey], 
       { revalidate: 600, tags: ['report-data'] } 
@@ -346,7 +360,7 @@ export async function getDashboardData(startDate: string, endDate: string) {
 
   try {
     const compressedData = await getCompressedAnalysis(sDate, eDate, startDate, endDate);
-    const decompressedBuffer = gunzipSync(Buffer.from(compressedData, 'base64'));
+    const decompressedBuffer = await decompress(Buffer.from(compressedData, 'base64'));
     const result = JSON.parse(decompressedBuffer.toString('utf-8'));
     return result;
   } catch (error: any) {

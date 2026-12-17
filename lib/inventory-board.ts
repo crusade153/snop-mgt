@@ -20,6 +20,7 @@ import type { DashboardAnalysis, IntegratedItem, InventoryBatch } from '@/types/
 import type { InventoryStockType, InventoryStockTypeFilter } from '@/lib/inventory-classification';
 import { classifyInventoryStatus, type InventoryRiskStatus } from '@/lib/inventory-status';
 import type { PriceSource } from '@/lib/ending-inventory-price';
+import { hasServingConversion, inventoryQuantity, type InventoryUnitMode } from '@/lib/inventory-units';
 
 export type InventoryViewMode = 'ALL' | 'PLANT' | 'LOGISTICS';
 
@@ -47,6 +48,7 @@ export interface InventoryBoardBatchRow {
   name: string;
   unit: string;
   umrezBox: number;
+  sikPerBase?: number;
   quantity: number;
   status: InventoryBoardStatus;
   expirationDateStr: string;
@@ -71,6 +73,7 @@ export interface InventoryBoardItemRow {
   name: string;
   unit: string;
   umrezBox: number;
+  sikPerBase?: number;
 
   /** 순소요 일평균 = 납품출고 + 생산투입(MB51 261-262) */
   ads30: number;
@@ -114,13 +117,6 @@ export interface InventoryBoardSummary {
   batchRowCount: number;
   pricedItemCount: number;
   currentMonthItemCount: number;
-  totalAds30: number;
-  totalAds60: number;
-  totalAds90: number;
-  /** 위 합계 중 생산투입(261-262) 순소요분 */
-  totalUsageAds30: number;
-  totalUsageAds60: number;
-  totalUsageAds90: number;
   statusQty: InventoryStatusQty;
 }
 
@@ -153,6 +149,15 @@ export const INVENTORY_BOARD_STATUS_LABELS: Record<InventoryBoardStatus, string>
   healthy: '양호',
   no_expiry: '기한없음',
   quality_hold: '품질대기',
+};
+
+export const INVENTORY_BOARD_BUCKET_LABELS: Record<keyof InventoryBoardBuckets, string> = {
+  under50: '~50% (유효)',
+  r50_70: '50~70%',
+  r70_75: '70~75%',
+  r75_85: '75~85%',
+  over85: '85%~',
+  noExpiry: '기한없음',
 };
 
 /** 잔여일 짧은 순으로 보여주기 위한 정렬 가중치 */
@@ -233,12 +238,6 @@ export function buildInventoryBoard(
     batchRowCount: 0,
     pricedItemCount: 0,
     currentMonthItemCount: 0,
-    totalAds30: 0,
-    totalAds60: 0,
-    totalAds90: 0,
-    totalUsageAds30: 0,
-    totalUsageAds60: 0,
-    totalUsageAds90: 0,
     statusQty: createStatusQty(),
   };
 
@@ -250,12 +249,8 @@ export function buildInventoryBoard(
       if (!matched) return;
     }
 
-    const scoped = pickBatches(item, viewMode).filter((batch) => {
-      const matchesStockType = stockType === 'ALL' || batch.stockType === stockType;
-      const matchesLine = productionLine === 'ALL' || batch.dispo === productionLine;
-      return matchesStockType && matchesLine;
-    });
-    if (scoped.length === 0) return;
+    const sourceBatches = pickBatches(item, viewMode);
+    if (sourceBatches.length === 0) return;
 
     const rows: InventoryBoardBatchRow[] = [];
     const statusQty = createStatusQty();
@@ -276,12 +271,16 @@ export function buildInventoryBoard(
     let hasEndingPrice = false;
     let hasCurrentMonth = false;
 
-    scoped.forEach((batch) => {
+    for (const batch of sourceBatches) {
+      if (stockType !== 'ALL' && batch.stockType !== stockType) continue;
+      if (productionLine !== 'ALL' && batch.dispo !== productionLine) continue;
+
       // 품질대기(검사중) 수량은 플랜트 배치에만 붙는다
       const qualityQty = batch.source === 'PLANT' ? batch.qualityQuantity || 0 : 0;
       if (quantityMode && qualityQty > 0) {
+        const qualityValue = qualityQty * (batch.valuationUnitPrice || 0);
         qualityStock += qualityQty;
-        qualityStockValue += qualityQty * (batch.valuationUnitPrice || 0);
+        qualityStockValue += qualityValue;
 
         // 품질대기 행은 상태 탭(유통기한 판정)의 대상이 아니라 '전체' 에서만 보여준다
         if (showQuality && statusFilter === 'all') {
@@ -290,6 +289,7 @@ export function buildInventoryBoard(
             name: item.name,
             unit: item.unit,
             umrezBox: item.umrezBox,
+            sikPerBase: item.sikPerBase,
             quantity: qualityQty,
             status: 'quality_hold',
             expirationDateStr: batch.expirationDate === '기한없음' ? '-' : batch.expirationDate,
@@ -300,17 +300,17 @@ export function buildInventoryBoard(
             stockType: batch.stockType,
             dispo: batch.dispo,
             productionLine: batch.productionLine,
-            stockValue: qualityQty * (batch.valuationUnitPrice || 0),
+            stockValue: qualityValue,
             priceSource: batch.priceSource,
             isQuality: true,
           });
         }
       }
 
-      if (batch.quantity <= 0) return;
+      if (batch.quantity <= 0) continue;
 
       const status = classifyInventoryStatus(batch.expirationDate, batch.remainDays);
-      if (statusFilter !== 'all' && status !== statusFilter) return;
+      if (statusFilter !== 'all' && status !== statusFilter) continue;
 
       const noExpiry = status === 'no_expiry';
 
@@ -319,6 +319,7 @@ export function buildInventoryBoard(
         name: item.name,
         unit: item.unit,
         umrezBox: item.umrezBox,
+        sikPerBase: item.sikPerBase,
         quantity: batch.quantity,
         status,
         expirationDateStr: noExpiry ? '-' : batch.expirationDate,
@@ -365,7 +366,7 @@ export function buildInventoryBoard(
         buckets[key] += batch.quantity;
         bucketValues[key] += batch.stockValue;
       }
-    });
+    }
 
     const hasQualityOnly = rows.length === 0 && qualityStock > 0 && statusFilter === 'all';
     if (rows.length === 0 && !hasQualityOnly) return;
@@ -394,6 +395,7 @@ export function buildInventoryBoard(
       name: item.name,
       unit: item.unit,
       umrezBox: item.umrezBox,
+      sikPerBase: item.sikPerBase,
       ads30,
       ads60,
       ads90,
@@ -418,16 +420,10 @@ export function buildInventoryBoard(
       batches: rows,
     });
 
-    batches.push(...rows);
+    for (const row of rows) batches.push(row);
 
     summary.totalValue += pricedValue;
     summary.riskValue += riskValue;
-    summary.totalAds30 += ads30;
-    summary.totalAds60 += ads60;
-    summary.totalAds90 += ads90;
-    summary.totalUsageAds30 += usageAds30;
-    summary.totalUsageAds60 += usageAds60;
-    summary.totalUsageAds90 += usageAds90;
     if (priceSource === 'ENDING_INVENTORY') summary.pricedItemCount += 1;
     else if (priceSource === 'CURRENT_MONTH') summary.currentMonthItemCount += 1;
     INVENTORY_STATUS_ORDER.forEach((key) => {
@@ -435,16 +431,37 @@ export function buildInventoryBoard(
     });
   });
 
-  // 배치 목록은 '가장 위험한 것 먼저'가 기본이다 (기한없음은 맨 뒤)
-  batches.sort((a, b) => {
+  summary.itemCount = items.length;
+  summary.batchRowCount = batches.length;
+
+  return { items, batches, summary };
+}
+
+/** 배치 탭과 엑셀에서만 전체 배치 정렬이 필요하다. */
+export function sortInventoryBatches(batches: InventoryBoardBatchRow[]) {
+  return [...batches].sort((a, b) => {
     const aDays = a.remainDays ?? Number.POSITIVE_INFINITY;
     const bDays = b.remainDays ?? Number.POSITIVE_INFINITY;
     if (aDays !== bDays) return aDays - bDays;
     return a.code.localeCompare(b.code);
   });
+}
 
-  summary.itemCount = items.length;
-  summary.batchRowCount = batches.length;
+export function summarizeInventoryAds(items: InventoryBoardItemRow[], mode: InventoryUnitMode) {
+  const totals = { ads30: 0, ads60: 0, ads90: 0, usageAds30: 0, usageAds60: 0, usageAds90: 0, missingCount: 0 };
+  for (const item of items) {
+    if (mode === 'SIK' && !hasServingConversion(item)) {
+      totals.missingCount += 1;
+      continue;
+    }
 
-  return { items, batches, summary };
+    const { convert } = inventoryQuantity(mode, item);
+    totals.ads30 += convert(item.ads30);
+    totals.ads60 += convert(item.ads60);
+    totals.ads90 += convert(item.ads90);
+    totals.usageAds30 += convert(item.usageAds30);
+    totals.usageAds60 += convert(item.usageAds60);
+    totals.usageAds90 += convert(item.usageAds90);
+  }
+  return totals;
 }

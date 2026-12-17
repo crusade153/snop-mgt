@@ -8,7 +8,7 @@ import {
   LayoutDashboard, Truck, ClipboardList, FileText,
   Factory, ChevronRight,
   Boxes, BrainCircuit, LineChart, LogOut,
-  CalendarRange, X, Star, UserCog, Bot, Megaphone, PanelLeftClose,
+  CalendarRange, X, Star, UserCog, Megaphone, PanelLeftClose,
   Link2, Network, ReceiptText
 } from 'lucide-react';
 import { useUiStore } from '@/store/ui-store';
@@ -29,7 +29,6 @@ const menuItems = [
   { name: '자재 연결', href: '/materials', icon: Link2 },
   { name: '생산 분석', href: '/production', icon: Factory },
   { name: '수요 예측', href: '/forecast', icon: BrainCircuit },
-  { name: '머신러닝 예측 검증', href: '/ml-forecast', icon: Bot },
   { name: '시뮬레이션 (ATP)', href: '/simulation', icon: LineChart },
 ];
 

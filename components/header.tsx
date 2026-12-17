@@ -17,7 +17,7 @@ const UNIT_OPTIONS = [
 
 export default function Header() {
   const pathname = usePathname();
-  const supportsServing = pathname === '/stock' || pathname === '/dashboard' ||
+  const supportsServing = pathname === '/sales-report' || pathname === '/stock' || pathname === '/dashboard' ||
     pathname === '/favorites' || pathname.startsWith('/product/');
   const { startDate, endDate, setRange } = useDateStore();
   const ui = useUiStore();

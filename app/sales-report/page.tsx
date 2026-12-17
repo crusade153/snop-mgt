@@ -26,11 +26,14 @@ import SalesTrendChart from '@/components/charts/sales-trend-chart';
 import InfoTooltip from '@/components/info-tooltip';
 import { useKoreanInput } from '@/hooks/use-korean-input';
 import { useUrlFilters } from '@/hooks/use-url-filters';
+import { selectInventoryUnitMode, useUiStore } from '@/store/ui-store';
+import { INVENTORY_UNIT_LABELS } from '@/lib/inventory-units';
 import { exportToExcel } from '@/lib/excel-export';
 import {
   SALES_BASIS_TEXT,
   formatEok,
   formatQty,
+  salesQuantity,
   formatRate,
   formatWon,
   type SalesProductRow,
@@ -123,6 +126,9 @@ function SalesReportInner() {
 
   const board = data?.board ?? null;
   const kpi = board?.kpi;
+  const unitMode = useUiStore(selectInventoryUnitMode);
+  const unitLabel = INVENTORY_UNIT_LABELS[unitMode];
+  const summary = unitMode === 'BASE' ? null : board?.quantities[unitMode];
 
   // ── 구성비 차트 데이터 ───────────────────────────────────
   const rankItems: RankBarItem[] = useMemo(() => {
@@ -199,13 +205,14 @@ function SalesReportInner() {
         '총매출액(원)': Math.round(row.gross),
         '반품·조정 차감(원)': Math.round(row.deduction),
         '구성비(%)': Number(row.share.toFixed(3)),
-        '수량': Math.round(row.qty),
+        '수량': salesQuantity(row, unitMode).value,
+        '단위': salesQuantity(row, unitMode).unit,
         '전표건수': row.docs,
         // 분류 근거. 빈 값이면 자재마스터에 없다는 뜻이라 팀·채널이 「미분류」로 잡힌 줄이다.
         'DISPO': row.dispo,
         '제품계층2': row.lv2,
       })),
-      `매출리포트_제품별_${SALES_SCOPE_LABELS[scope]}_${from}~${to}`,
+      `매출리포트_제품별_${unitLabel}_${SALES_SCOPE_LABELS[scope]}_${from}~${to}`,
     );
   };
 
@@ -389,9 +396,11 @@ function SalesReportInner() {
               negative
             />
             <KpiTile
-              title="판매수량"
-              value={formatQty(kpi.qty)}
-              hint="기본단위(대부분 EA)"
+              title={`판매수량 (${unitLabel})`}
+              value={summary && !summary.count ? '—' : formatQty(summary?.total ?? kpi.qty)}
+              hint={summary
+                ? `환산 ${summary.count.toLocaleString()}종 · 미환산 ${summary.missing.toLocaleString()}종 제외`
+                : '품목별 기본단위 합계'}
             />
             <KpiTile
               title="거래처 · 품목"
@@ -486,7 +495,7 @@ function SalesReportInner() {
                     <th className="px-4 py-2.5 text-left font-medium w-[100px]">브랜드</th>
                     <th className="px-4 py-2.5 text-right font-medium w-[120px]">차감후 매출액</th>
                     <th className="px-4 py-2.5 text-right font-medium w-[70px]">구성비</th>
-                    <th className="px-4 py-2.5 text-right font-medium w-[100px]">수량</th>
+                    <th className="px-4 py-2.5 text-right font-medium w-[145px]">수량 ({unitLabel})</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-neutral-100">
@@ -514,7 +523,7 @@ function SalesReportInner() {
                         {row.share.toFixed(2)}%
                       </td>
                       <td className="px-4 py-2.5 text-right tabular-nums text-neutral-600">
-                        {formatQty(row.qty)}
+                        <SalesQuantityCell row={row} mode={unitMode} />
                       </td>
                     </tr>
                   ))}
@@ -567,6 +576,20 @@ function SalesReportInner() {
 }
 
 /** KPI 한 칸. 숫자는 텍스트 색을 쓰고 색으로만 의미를 싣지 않는다(증감은 화살표가 함께 간다). */
+function SalesQuantityCell({ row, mode }: {
+  row: SalesProductRow;
+  mode: Parameters<typeof salesQuantity>[1];
+}) {
+  const { value, unit } = salesQuantity(row, mode);
+  const fallback = mode !== 'BASE' && row[mode] === null;
+  return (
+    <span className={fallback ? 'text-amber-700' : undefined}
+      title={fallback ? '환산비가 없어 기본단위로 표시하며 판매수량 합계에서 제외합니다.' : undefined}>
+      {formatQty(value)} {unit}
+    </span>
+  );
+}
+
 function KpiTile({
   title,
   value,

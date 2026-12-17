@@ -83,6 +83,9 @@ export interface SalesCustomerRow {
 }
 
 export interface SalesProductRow {
+  baseUnit: string;
+  SIK: number | null;
+  BOX: number | null;
   matnr: string;
   name: string;
   matkl: string;
@@ -111,6 +114,7 @@ export interface SalesProductRow {
 
 export interface SalesReportBoard {
   kpi: SalesKpi;
+  quantities: Record<'SIK' | 'BOX', { total: number; missing: number; count: number }>;
   monthly: SalesMonthPoint[];
   ranks: Record<SalesDimension, SalesRankRow[]>;
   customers: SalesCustomerRow[];
@@ -255,6 +259,9 @@ export function buildSalesBoard(
       );
       return {
         matnr,
+        baseUnit: r.base_unit || '기준',
+        SIK: r.base_unit === 'SIK' ? num(r.qty) : num(r.sik_factor) > 0 ? num(r.qty) * num(r.sik_factor) : null,
+        BOX: r.base_unit === 'BOX' ? num(r.qty) : num(r.box_factor) > 0 ? num(r.qty) * num(r.box_factor) : null,
         name: r.k2 ?? '',
         matkl: r.k3 ?? '(미분류)',
         brand: r.k4 ?? '(미분류)',
@@ -306,7 +313,7 @@ export function buildSalesBoard(
       }))
       // 금액 순으로 세우되, 금액이 같으면 `/weekly` 표의 행 순서를 따른다.
       .sort((a, b) => b.net - a.net || a.weight - b.weight)
-      .map(({ weight: _weight, ...row }) => row);
+      .map(({ key, net, share, qty, docs }) => ({ key, net, share, qty, docs }));
   };
 
   const ranks: Record<SalesDimension, SalesRankRow[]> = {
@@ -324,12 +331,26 @@ export function buildSalesBoard(
     vkgrp: toRanks('VKGRP'),
   };
 
+  // 제품 표 상한을 적용하기 전에 환산 가능한 품목만 합산한다.
+  const summarize = (mode: 'SIK' | 'BOX') => {
+    let total = 0;
+    let count = 0;
+    for (const product of allProducts) {
+      const value = product[mode];
+      if (value === null) continue;
+      total += value;
+      count++;
+    }
+    return { total, count, missing: allProducts.length - count };
+  };
+
   // 상한을 넘겼으면 잘렸다고 본다. 표 아래에 그대로 알린다 — 합계와 표가 안 맞는 이유가 이것뿐이라야 한다.
   return {
     kpi,
     monthly,
     ranks,
     customers,
+    quantities: { SIK: summarize('SIK'), BOX: summarize('BOX') },
     products: allProducts.slice(0, PRODUCT_ROW_LIMIT),
     productsTruncated: allProducts.length > PRODUCT_ROW_LIMIT,
   };
@@ -355,8 +376,15 @@ export function formatWon(won: number): string {
   return `${Math.round(won).toLocaleString('ko-KR')}원`;
 }
 
+const quantityFormatter = new Intl.NumberFormat('ko-KR', { maximumFractionDigits: 3 });
+
+export function salesQuantity(row: SalesProductRow, mode: 'BASE' | 'SIK' | 'BOX') {
+  const value = mode === 'BASE' ? null : row[mode];
+  return { value: value ?? row.qty, unit: value === null ? row.baseUnit : mode === 'SIK' ? '식' : 'BOX' };
+}
+
 export function formatQty(qty: number): string {
-  return Math.round(qty).toLocaleString('ko-KR');
+  return quantityFormatter.format(qty);
 }
 
 export function formatRate(value: number | null, digits = 1): string {
@@ -375,7 +403,7 @@ export const SALES_BASIS_TEXT = [
   '기준: SAP 청구매출(SD_SO)의 빌링일자(FKDAT). 「종합 현황」의 납품매출(납품요청일 VDATU)과는 기준이 달라 숫자가 다른 것이 정상이다.',
   '차감후 매출액 = 총매출액 − 차감. 반품·매출조정 전표가 음수 금액으로 들어 있어 합계가 곧 이 값이다.',
   '⚠️ 이 값은 사내에서 말하는 「순매출」이 아니다. 여기서 빠진 것은 반품·매출조정·매출이관뿐이고, 프로모션비·행사비는 차감되지 않았다.',
-  '판매수량은 기본단위(FKLMG) 합이다. 무상오더는 수량만 있고 금액이 0 이라 수량으로 나눈 단가는 실제 판매단가보다 낮게 나온다.',
+  '판매수량은 청구 기본수량(FKLMG)을 재고와 같은 SAP 자재 마스터 기준으로 환산합니다. 식·BOX 환산이 불가능한 품목은 기본단위로 표시하며 수량 합계에서 제외합니다. 매출액은 모든 품목을 포함합니다. 무상오더는 수량만 있고 금액이 0 이라 수량으로 나눈 단가는 실제 판매단가보다 낮게 나온다.',
   '유통채널 10=내수, 20=수출.',
   '제품 구분은 자재코드 대역이다 — 완제품 5xxxxxxx, 상품 6xxxxxxx, 기타는 그 밖(포장재·부재료·원재료·반제품 판매). 버튼을 누르면 상단 KPI·추이·구성비까지 같은 모수로 좁아진다.',
   '팀은 자재마스터 DISPO 로, 채널은 제품계층 2레벨로 판정한다 — 「주간 요약」 장표의 「팀별」·「채널별」과 같은 기준이다. 단 사업부가 지정한 자소용 반제품·굿즈·플래그쉽/파트너스 상품 81품목은 제품계층과 상관없이 「기타」 채널이다.',

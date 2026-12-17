@@ -77,7 +77,7 @@ const {
   previousYearRange,
   PRODUCT_ROW_LIMIT,
 } = await import('@/lib/sales-report/query');
-const { buildSalesBoard, daySpan, shiftYmYear } = await import('@/lib/sales-report/board');
+const { buildSalesBoard, salesQuantity, daySpan, shiftYmYear } = await import('@/lib/sales-report/board');
 const { buildSalesMasterMaps, productScopeOfMaterial } = await import('@/lib/sales-report/segment');
 // 채널 판정의 원천은 `/weekly` 와 같은 마스터 쿼리다(액션도 이 둘을 그대로 쓴다).
 const { buildMaterialHierarchyQuery } = await import('@/lib/weekly/queries');
@@ -155,6 +155,29 @@ for (const k of ['TOTAL_CUR', 'TOTAL_PREV', 'MONTH_CUR', 'MONTH_PREV', 'CHANNEL'
 }
 
 const board = buildSalesBoard(rows, params, master);
+
+// 집계 경로와 독립적으로 청구 전표 단위에서 환산한 합계와 대조한다.
+{
+  const [expected] = await query(`
+    SELECT SUM(s.NETWR) AS net, SUM(s.FKLMG) AS qty,
+      SUM(IF(s.MEINS = 'SIK', s.FKLMG, IF(m.UMREN_SIK > 0 AND m.UMREZ_SIK > 0,
+        SAFE_DIVIDE(s.FKLMG * m.UMREN_SIK, m.UMREZ_SIK), NULL))) AS sik,
+      SUM(IF(s.MEINS = 'BOX', s.FKLMG, IF(m.UMREN_BOX > 0 AND m.UMREZ_BOX > 0,
+        SAFE_DIVIDE(s.FKLMG * m.UMREN_BOX, m.UMREZ_BOX), NULL))) AS boxes
+    FROM \`harimfood-361004.harim_sap_bi.SD_SO\` s
+    LEFT JOIN \`harimfood-361004.harim_sap_bi.SD_MARA\` m USING (MATNR, MEINS)
+    WHERE FKDAT BETWEEN @curFrom AND @curTo
+  `, { curFrom: params.from.replaceAll('-', ''), curTo: params.to.replaceAll('-', '') });
+  const { SIK, BOX } = board.quantities;
+  check('원장 매출액 및 기본수량 일치', near(board.kpi.net, expected.net) && Math.abs(board.kpi.qty - expected.qty) < 0.001);
+  check('식 환산 합계', SIK.count > 0 && Math.abs(SIK.total - expected.sik) < 0.001, JSON.stringify(SIK));
+  check('BOX 환산 합계', BOX.count > 0 && Math.abs(BOX.total - expected.boxes) < 0.001, JSON.stringify(BOX));
+  const fallback = salesQuantity({ qty: 12, baseUnit: 'EA', SIK: null }, 'SIK');
+  check('미환산 품목 기본단위 유지', fallback.value === 12 && fallback.unit === 'EA');
+  const returned = salesQuantity({ qty: -2, baseUnit: 'EA', SIK: -10 }, 'SIK');
+  check('반품 수량 부호 유지', returned.value === -10 && returned.unit === '식');
+  check('매출 리포트 캐시 2MB 이하', Buffer.byteLength(JSON.stringify(board)) < 2 * 1024 * 1024);
+}
 
 console.log('\n[3] 차감후 매출액 부호 분해');
 {

@@ -167,6 +167,9 @@ export interface SalesRawRow {
   gross: number | null;
   ded: number | null;
   qty: number | null;
+  base_unit: string | null;
+  sik_factor: number | null;
+  box_factor: number | null;
   docs: number | null;
   custs: number | null;
   items: number | null;
@@ -211,6 +214,7 @@ export function buildSalesReportQuery(): string {
       SUM(IF(NETWR > 0, NETWR, 0)) AS gross,
       SUM(IF(NETWR < 0, -NETWR, 0)) AS ded,
       SUM(FKLMG) AS qty,
+      CAST(NULL AS STRING) AS base_unit,
       COUNT(DISTINCT VBELN) AS docs,
       COUNT(DISTINCT KUNAG) AS custs,
       COUNT(DISTINCT MATNR) AS items
@@ -220,7 +224,7 @@ export function buildSalesReportQuery(): string {
   return `
     WITH base AS (
       SELECT
-        FKDAT, NETWR, FKLMG, VBELN, KUNAG, MATNR,
+        FKDAT, NETWR, FKLMG, MEINS, VBELN, KUNAG, MATNR,
         IFNULL(NULLIF(TRIM(MATNR_T), ''), MATNR) AS matnr_t,
         IFNULL(NULLIF(TRIM(NAME1_KUNAG), ''), '(미지정)') AS cust_nm,
         IFNULL(NULLIF(TRIM(BEZEI_KVGR1_MASTER), ''), '(미분류)') AS channel_nm,
@@ -288,6 +292,7 @@ export function buildSalesReportQuery(): string {
         SUM(IF(NETWR > 0, NETWR, 0)) AS gross,
         SUM(IF(NETWR < 0, -NETWR, 0)) AS ded,
         SUM(FKLMG) AS qty,
+        IF(COUNT(DISTINCT MEINS) = 1, MAX(MEINS), NULL) AS base_unit,
         COUNT(DISTINCT VBELN) AS docs,
         COUNT(DISTINCT KUNAG) AS custs,
         COUNT(DISTINCT MATNR) AS items
@@ -297,16 +302,29 @@ export function buildSalesReportQuery(): string {
       GROUP BY k1
     )
 
-    SELECT * FROM total_cur
-    UNION ALL SELECT * FROM total_prev
-    UNION ALL SELECT * FROM months_cur
-    UNION ALL SELECT * FROM months_prev
-    UNION ALL SELECT * FROM channels
-    UNION ALL SELECT * FROM brands
-    UNION ALL SELECT * FROM matkls
-    UNION ALL SELECT * FROM vkgrps
-    UNION ALL SELECT * FROM customers
-    UNION ALL SELECT * FROM products
+    SELECT r.*,
+      IF(r.base_unit = m.MEINS AND m.UMREN_SIK > 0 AND m.UMREZ_SIK > 0,
+         SAFE_DIVIDE(m.UMREN_SIK, m.UMREZ_SIK), NULL) AS sik_factor,
+      IF(r.base_unit = m.MEINS AND m.UMREN_BOX > 0 AND m.UMREZ_BOX > 0,
+         SAFE_DIVIDE(m.UMREN_BOX, m.UMREZ_BOX), NULL) AS box_factor
+    FROM (
+      SELECT * FROM total_cur
+      UNION ALL SELECT * FROM total_prev
+      UNION ALL SELECT * FROM months_cur
+      UNION ALL SELECT * FROM months_prev
+      UNION ALL SELECT * FROM channels
+      UNION ALL SELECT * FROM brands
+      UNION ALL SELECT * FROM matkls
+      UNION ALL SELECT * FROM vkgrps
+      UNION ALL SELECT * FROM customers
+      UNION ALL SELECT * FROM products
+    ) r
+    -- 전표를 먼저 집계하고 품목에만 단위를 붙여 매출액 중복을 막는다.
+    LEFT JOIN (
+      SELECT MATNR, MEINS, UMREN_SIK, UMREZ_SIK, UMREN_BOX, UMREZ_BOX
+      FROM \`harimfood-361004.harim_sap_bi.SD_MARA\`
+      QUALIFY COUNT(*) OVER (PARTITION BY MATNR) = 1
+    ) m ON r.kind = 'PRODUCT' AND r.k1 = m.MATNR
   `;
 }
 

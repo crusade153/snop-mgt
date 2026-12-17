@@ -91,7 +91,7 @@ async function runSalesReport(params: SalesReportParams): Promise<SalesReportBoa
 /**
  * 캐시 키에 버전 문자열이 박혀 있다. **집계 결과가 바뀌는 수정을 했으면 v 를 올려야** 캐시가 갈린다.
  *
- * 결과 크기는 제품 1,500행이 상한이라 항목당 2MB 제한에 한참 못 미친다(실측 수백 KB).
+ * 결과 크기는 제품 3,000행이 상한이라 항목당 2MB 제한에 한참 못 미친다(실측 수백 KB).
  * 그래서 대시보드 분석처럼 gzip 으로 싸지 않는다 — 상한을 올리게 되면 그때 gzip 패턴을 따를 것.
  */
 export async function getSalesReport(input: SalesReportParams): Promise<SalesReportPayload> {
@@ -115,7 +115,7 @@ export async function getSalesReport(input: SalesReportParams): Promise<SalesRep
     //     (v2: 월 추이를 당기·전년 각자의 구간에서 집계 + 제품 표를 자재코드로만 묶음)
     // v4: 팀 축이 쓰는 주간 장표 임시 카테고리표 2차(35품목) 추가.
     // v5: 채널 축에 사업부 지정 「항상 기타」 자재 81품목(lib/weekly/channel-overrides.ts) 적용.
-    'sales-report-v5',
+    'sales-report-v6-units',
     params.from,
     params.to,
     params.vtweg,
